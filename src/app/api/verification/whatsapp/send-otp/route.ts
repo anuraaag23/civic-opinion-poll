@@ -1,57 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { normalizePhone, generateParticipationFingerprint } from '@/lib/crypto';
-import { generateOtp } from '@/lib/verification/otp';
+import { generateOtpAsync } from '@/lib/verification/otp';
 import { sendWhatsAppOtp } from '@/lib/whatsapp/baileys';
-
-// In-memory rate limiter for WhatsApp OTP requests: max 3 per 5 minutes per phone
-const phoneRateLimits = new Map<string, { count: number; resetAt: number }>();
-// In-memory rate limiter for IP addresses: max 10 OTP requests per 10 minutes per IP
-const ipRateLimits = new Map<string, { count: number; resetAt: number }>();
-
-function checkPhoneRateLimit(phone: string): boolean {
-  const now = Date.now();
-  if (phoneRateLimits.size > 2000) {
-    for (const [key, val] of phoneRateLimits.entries()) {
-      if (now > val.resetAt) phoneRateLimits.delete(key);
-    }
-  }
-
-  const entry = phoneRateLimits.get(phone);
-  if (!entry || now > entry.resetAt) {
-    phoneRateLimits.set(phone, { count: 1, resetAt: now + 5 * 60 * 1000 });
-    return true;
-  }
-
-  if (entry.count >= 3) {
-    return false;
-  }
-
-  entry.count += 1;
-  return true;
-}
-
-function checkIpRateLimit(ip: string): boolean {
-  const now = Date.now();
-  if (ipRateLimits.size > 2000) {
-    for (const [key, val] of ipRateLimits.entries()) {
-      if (now > val.resetAt) ipRateLimits.delete(key);
-    }
-  }
-
-  const entry = ipRateLimits.get(ip);
-  if (!entry || now > entry.resetAt) {
-    ipRateLimits.set(ip, { count: 1, resetAt: now + 10 * 60 * 1000 });
-    return true;
-  }
-
-  if (entry.count >= 10) {
-    return false;
-  }
-
-  entry.count += 1;
-  return true;
-}
+import { checkRateLimitAsync } from '@/lib/security/rate-limit';
+import { isProductionMode } from '@/lib/config/site';
 
 export async function POST(request: NextRequest) {
   try {
@@ -60,10 +13,24 @@ export async function POST(request: NextRequest) {
       request.headers.get('x-real-ip') ||
       '127.0.0.1';
 
-    if (!checkIpRateLimit(ip)) {
+    const ipRate = await checkRateLimitAsync(`otp_ip:${ip}`, 10, 600);
+    if (!ipRate.allowed) {
       return NextResponse.json(
         { success: false, error: 'Too many OTP requests from your network. Please wait 10 minutes before trying again.' },
-        { status: 429 }
+        { status: 429, headers: { 'Retry-After': String(ipRate.retryAfterSeconds || 600) } }
+      );
+    }
+
+    const siteSettings = await db.getSiteSettings();
+    if (siteSettings.maintenanceMode || siteSettings.allowVoting === false) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: siteSettings.maintenanceMode
+            ? 'Platform is under scheduled maintenance. Verification is temporarily paused.'
+            : 'Voting is temporarily paused by the administrator.',
+        },
+        { status: 503 }
       );
     }
 
@@ -109,11 +76,12 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Rate limiting check
-    if (!checkPhoneRateLimit(normalized)) {
+    // Shared DB-backed rate limiting check per phone
+    const phoneRate = await checkRateLimitAsync(`otp_phone:${normalized}`, 3, 300);
+    if (!phoneRate.allowed) {
       return NextResponse.json(
         { success: false, error: 'Too many OTP requests for this phone number. Please wait 5 minutes before trying again.' },
-        { status: 429 }
+        { status: 429, headers: { 'Retry-After': String(phoneRate.retryAfterSeconds || 300) } }
       );
     }
 
@@ -133,21 +101,21 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Generate 6-digit OTP
-    const { code, expiresAt } = generateOtp(normalized, cleanPollId);
+    // Generate serverless-safe hashed 6-digit OTP
+    const { code, expiresAt } = await generateOtpAsync(normalized, cleanPollId);
 
-    // Send OTP via Baileys WhatsApp Service
+    // Dispatch OTP via configured WhatsApp provider
     const dispatchResult = await sendWhatsAppOtp(normalized, code, poll.title_en);
 
     if (!dispatchResult.success) {
       return NextResponse.json(
         { success: false, error: dispatchResult.error || 'Failed to dispatch WhatsApp OTP. Please try again.' },
-        { status: 500 }
+        { status: 503 }
       );
     }
 
     await db.recordAuditEvent('verification_otp_dispatched', cleanPollId, {
-      method: 'WHATSAPP_BAILEYS',
+      method: 'WHATSAPP_OTP',
       deliveredVia: dispatchResult.deliveredVia,
     });
 
@@ -156,7 +124,7 @@ export async function POST(request: NextRequest) {
       message: 'Verification OTP sent to your WhatsApp number.',
       expiresAt: new Date(expiresAt).toISOString(),
       deliveredVia: dispatchResult.deliveredVia,
-      devOtp: process.env.NODE_ENV === 'production' ? undefined : dispatchResult.devOtp,
+      devOtp: isProductionMode() ? undefined : dispatchResult.devOtp,
     });
   } catch (err) {
     console.error('WhatsApp send-otp error:', err);

@@ -1,12 +1,10 @@
 import { db } from '../db';
+import { getSiteUrl, isProductionMode, validateGatewayUrl } from '../config/site';
 
 /**
  * WhatsApp OTP Dispatch Service
- * Supports multiple server-side dispatch engines:
- * 1. Cloud-hosted Baileys Gateway (Render, Railway, VPS, Docker, or Cloudflare Tunnel)
- * 2. Official Meta WhatsApp Business Cloud API (100% Serverless, directly from Next.js on Vercel)
- * 3. Hosted Cloud Gateways (UltraMsg / Green-API)
- * 4. Development Simulator fallback for testing
+ * Strictly honors the configured active provider and fallbackToSimulator policy.
+ * Never returns fake success when real delivery fails and fallback is disabled.
  */
 
 export interface WhatsAppDispatchResult {
@@ -19,12 +17,9 @@ export interface WhatsAppDispatchResult {
     | 'greenapi_cloud'
     | 'dev_simulator';
   error?: string;
-  devOtp?: string; // Exposed only in development/test for rapid testing
+  devOtp?: string;
 }
 
-/**
- * Normalizes an Indian phone number to WhatsApp JID format: 91XXXXXXXXXX@s.whatsapp.net
- */
 export function formatWhatsAppJid(phoneNumber: string): string {
   let clean = phoneNumber.trim().replace(/[^0-9]/g, '');
   if (clean.startsWith('91') && clean.length === 12) {
@@ -35,9 +30,6 @@ export function formatWhatsAppJid(phoneNumber: string): string {
   return `91${clean}@s.whatsapp.net`;
 }
 
-/**
- * Formats a clean 10-digit Indian phone number
- */
 export function cleanIndianPhone(phoneNumber: string): string {
   let clean = phoneNumber.trim().replace(/[^0-9]/g, '');
   if (clean.startsWith('91') && clean.length === 12) {
@@ -48,9 +40,6 @@ export function cleanIndianPhone(phoneNumber: string): string {
   return clean;
 }
 
-/**
- * Dispatches a 6-digit OTP to the user's WhatsApp number on the server side.
- */
 export async function sendWhatsAppOtp(
   phoneNumber: string,
   otpCode: string,
@@ -66,6 +55,7 @@ export async function sendWhatsAppOtp(
   }
 
   const jid = formatWhatsAppJid(cleanPhone);
+  const siteUrl = getSiteUrl();
   const messageBody = `🇮🇳 *Mera-Vote | मेरा-वोट*
 *आधिकारिक मतदाता सत्यापन कोड (Official Voting OTP)*
 
@@ -79,9 +69,8 @@ Your 6-digit confidential voting OTP is: *${otpCode}*
 🗳️ 1 व्हाट्सएप नंबर = 1 मत | निष्पक्ष, अनाम एवं सुरक्षित मतदान।
 
 Poll: ${pollTitleEn}
-https://mera-vote.vercel.app/`;
+${siteUrl}/`;
 
-  // Load dynamic settings configured live via Admin Panel (or fallback to environment variables)
   let dynamicGw: import('../types').WhatsAppGatewayConfig | undefined;
   try {
     const siteSettings = await db.getSiteSettings();
@@ -89,50 +78,87 @@ https://mera-vote.vercel.app/`;
   } catch {}
 
   const activeProvider = dynamicGw?.provider;
+  const fallbackAllowed =
+    dynamicGw?.fallbackToSimulator !== false && !isProductionMode();
+  const isDevOrTest = process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test';
 
-  // 1. Meta WhatsApp Business Cloud API (Official & 100% Serverless on Vercel)
-  const metaToken = dynamicGw?.metaCloudToken || process.env.WHATSAPP_CLOUD_API_TOKEN || process.env.WHATSAPP_API_TOKEN;
-  const metaPhoneId = dynamicGw?.metaPhoneNumberId || process.env.WHATSAPP_PHONE_NUMBER_ID || process.env.WHATSAPP_NUMBER_ID;
+  let lastError = '';
 
-  if (activeProvider === 'meta_cloud_api' || (!activeProvider && metaToken && metaPhoneId)) {
-    if (metaToken && metaPhoneId) {
-      try {
-        const metaRes = await fetch(`https://graph.facebook.com/v20.0/${metaPhoneId}/messages`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${metaToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            messaging_product: 'whatsapp',
-            recipient_type: 'individual',
-            to: `91${cleanPhone}`,
-            type: 'text',
-            text: {
-              preview_url: false,
-              body: messageBody,
-            },
-          }),
-        });
+  // Helper to execute strict provider selection:
+  // When an explicit provider is selected in Admin Panel, only that provider is tried.
+  const shouldTry = (provider: import('../types').WhatsAppGatewayConfig['provider']) =>
+    !activeProvider || activeProvider === provider;
 
-        if (metaRes.ok) {
-          const metaData = await metaRes.json().catch(() => ({}));
-          return {
-            success: true,
-            messageId: metaData.messages?.[0]?.id || `meta-${Date.now()}`,
-            deliveredVia: 'meta_cloud_api',
-          };
-        } else {
-          const errJson = await metaRes.json().catch(() => ({}));
-          console.warn('Meta WhatsApp Cloud API error:', errJson);
-        }
-      } catch (metaErr) {
-        console.error('Failed to dispatch via Meta WhatsApp Cloud API:', metaErr);
-      }
+  // Explicit simulator mode
+  if (activeProvider === 'dev_simulator') {
+    if (isProductionMode() && dynamicGw?.fallbackToSimulator === false) {
+      return {
+        success: false,
+        deliveredVia: 'dev_simulator',
+        error: 'Simulator mode is disabled in strict production configuration.',
+      };
     }
+    if (isDevOrTest) {
+      console.log(`[WhatsApp Dev Simulator] OTP for +91 ${cleanPhone}: ${otpCode}`);
+    }
+    return {
+      success: true,
+      messageId: `server-sim-${Date.now()}`,
+      deliveredVia: 'dev_simulator',
+      devOtp: isDevOrTest ? otpCode : undefined,
+    };
   }
 
-  // 2. Cloud-hosted Baileys Gateway (Render, Railway, VPS, Docker, or Tunnel)
+  // 1. Meta WhatsApp Business Cloud API
+  const metaToken =
+    dynamicGw?.metaCloudToken ||
+    process.env.WHATSAPP_CLOUD_API_TOKEN ||
+    process.env.WHATSAPP_API_TOKEN;
+  const metaPhoneId =
+    dynamicGw?.metaPhoneNumberId ||
+    process.env.WHATSAPP_PHONE_NUMBER_ID ||
+    process.env.WHATSAPP_NUMBER_ID;
+
+  if (shouldTry('meta_cloud_api') && metaToken && metaPhoneId) {
+    try {
+      const metaRes = await fetch(`https://graph.facebook.com/v20.0/${encodeURIComponent(metaPhoneId)}/messages`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${metaToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: `91${cleanPhone}`,
+          type: 'text',
+          text: {
+            preview_url: false,
+            body: messageBody,
+          },
+        }),
+      });
+
+      if (metaRes.ok) {
+        const metaData = await metaRes.json().catch(() => ({}));
+        return {
+          success: true,
+          messageId: metaData.messages?.[0]?.id || `meta-${Date.now()}`,
+          deliveredVia: 'meta_cloud_api',
+        };
+      }
+      const errJson = await metaRes.json().catch(() => ({}));
+      lastError = errJson?.error?.message || `Meta Cloud API HTTP ${metaRes.status}`;
+      console.warn('[whatsapp] Meta Cloud API error:', lastError);
+    } catch (metaErr) {
+      lastError = metaErr instanceof Error ? metaErr.message : 'Meta Cloud API connection failed';
+      console.error('[whatsapp] Meta Cloud API exception:', lastError);
+    }
+  } else if (activeProvider === 'meta_cloud_api') {
+    lastError = 'Meta Cloud API token or Phone Number ID is not configured.';
+  }
+
+  // 2. Cloud-hosted Baileys Gateway (Render, Railway, VPS, Docker)
   const gatewayUrl =
     dynamicGw?.baileysGatewayUrl ||
     process.env.WHATSAPP_BAILEYS_GATEWAY_URL ||
@@ -145,10 +171,15 @@ https://mera-vote.vercel.app/`;
     process.env.BAILEYS_API_KEY ||
     '';
 
-  if (activeProvider === 'baileys_gateway' || (!activeProvider && gatewayUrl)) {
-    if (gatewayUrl) {
+  if (shouldTry('baileys_gateway') && gatewayUrl) {
+    const check = validateGatewayUrl(gatewayUrl);
+    if (!check.valid || !check.normalized) {
+      lastError = check.error || 'Invalid Baileys Gateway URL';
+    } else {
       try {
-        const response = await fetch(`${gatewayUrl.replace(/\/$/, '')}/send-message`, {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 15000);
+        const response = await fetch(`${check.normalized}/send-message`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -160,7 +191,9 @@ https://mera-vote.vercel.app/`;
             message: messageBody,
             text: messageBody,
           }),
+          signal: controller.signal,
         });
+        clearTimeout(timeout);
 
         if (response.ok) {
           const data = await response.json().catch(() => ({}));
@@ -169,29 +202,42 @@ https://mera-vote.vercel.app/`;
             messageId: data.messageId || data.id || `baileys-${Date.now()}`,
             deliveredVia: 'baileys_gateway',
           };
-        } else {
-          console.warn(`Baileys cloud gateway responded with HTTP ${response.status}.`);
         }
+        const errBody = await response.json().catch(() => ({}));
+        lastError = errBody?.error || `Baileys gateway returned HTTP ${response.status}`;
+        console.warn('[whatsapp] Baileys gateway error:', lastError);
       } catch (gatewayErr) {
-        console.error('Failed to communicate with WhatsApp Baileys cloud gateway:', gatewayErr);
+        lastError =
+          gatewayErr instanceof Error && gatewayErr.message.includes('aborted')
+            ? 'Baileys gateway timed out after 15s (server may be sleeping)'
+            : gatewayErr instanceof Error
+            ? gatewayErr.message
+            : 'Failed to communicate with Baileys gateway';
+        console.error('[whatsapp] Baileys gateway exception:', lastError);
       }
     }
+  } else if (activeProvider === 'baileys_gateway') {
+    lastError = 'Baileys Gateway URL is not configured.';
   }
 
-  // 3. UltraMsg Hosted Cloud API
-  const ultraInstance = process.env.WHATSAPP_ULTRAMSG_INSTANCE_ID;
-  const ultraToken = process.env.WHATSAPP_ULTRAMSG_TOKEN;
-  if (ultraInstance && ultraToken) {
+  // 3. UltraMsg Hosted Cloud API (reads admin config first, then env)
+  const ultraInstance = dynamicGw?.ultraMsgInstanceId || process.env.WHATSAPP_ULTRAMSG_INSTANCE_ID;
+  const ultraToken = dynamicGw?.ultraMsgToken || process.env.WHATSAPP_ULTRAMSG_TOKEN;
+
+  if (shouldTry('ultramsg_cloud') && ultraInstance && ultraToken) {
     try {
-      const ultraRes = await fetch(`https://api.ultramsg.com/${ultraInstance}/messages/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          token: ultraToken,
-          to: `91${cleanPhone}`,
-          body: messageBody,
-        }),
-      });
+      const ultraRes = await fetch(
+        `https://api.ultramsg.com/${encodeURIComponent(ultraInstance)}/messages/chat`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            token: ultraToken,
+            to: `91${cleanPhone}`,
+            body: messageBody,
+          }),
+        }
+      );
       if (ultraRes.ok) {
         const d = await ultraRes.json().catch(() => ({}));
         return {
@@ -200,24 +246,31 @@ https://mera-vote.vercel.app/`;
           deliveredVia: 'ultramsg_cloud',
         };
       }
+      lastError = `UltraMsg returned HTTP ${ultraRes.status}`;
     } catch (ultraErr) {
-      console.error('Failed to dispatch via UltraMsg:', ultraErr);
+      lastError = ultraErr instanceof Error ? ultraErr.message : 'UltraMsg dispatch failed';
     }
+  } else if (activeProvider === 'ultramsg_cloud') {
+    lastError = 'UltraMsg Instance ID or Token is not configured.';
   }
 
-  // 4. Green-API Hosted Cloud Instance
-  const greenId = process.env.WHATSAPP_GREENAPI_ID_INSTANCE;
-  const greenToken = process.env.WHATSAPP_GREENAPI_API_TOKEN;
-  if (greenId && greenToken) {
+  // 4. Green-API Hosted Cloud Instance (reads admin config first, then env)
+  const greenId = dynamicGw?.greenApiInstanceId || process.env.WHATSAPP_GREENAPI_ID_INSTANCE;
+  const greenToken = dynamicGw?.greenApiToken || process.env.WHATSAPP_GREENAPI_API_TOKEN;
+
+  if (shouldTry('greenapi_cloud') && greenId && greenToken) {
     try {
-      const greenRes = await fetch(`https://api.green-api.com/waInstance${greenId}/sendMessage/${greenToken}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chatId: `${formatWhatsAppJid(cleanPhone)}`,
-          message: messageBody,
-        }),
-      });
+      const greenRes = await fetch(
+        `https://api.green-api.com/waInstance${encodeURIComponent(greenId)}/sendMessage/${encodeURIComponent(greenToken)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chatId: formatWhatsAppJid(cleanPhone),
+            message: messageBody,
+          }),
+        }
+      );
       if (greenRes.ok) {
         const d = await greenRes.json().catch(() => ({}));
         return {
@@ -226,33 +279,40 @@ https://mera-vote.vercel.app/`;
           deliveredVia: 'greenapi_cloud',
         };
       }
+      lastError = `Green-API returned HTTP ${greenRes.status}`;
     } catch (greenErr) {
-      console.error('Failed to dispatch via Green-API:', greenErr);
+      lastError = greenErr instanceof Error ? greenErr.message : 'Green-API dispatch failed';
     }
+  } else if (activeProvider === 'greenapi_cloud') {
+    lastError = 'Green-API Instance ID or Token is not configured.';
   }
 
-  // 5. Local / Development Simulator Mode (Strictly for dev/testing)
-  const isDevOrTest = process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test';
-
-  if (isDevOrTest) {
-    console.log('----------------------------------------------------');
-    console.log(`[WhatsApp Server OTP Dispatch] To: +91 ${cleanPhone} (${jid})`);
-    console.log(`[WhatsApp Server OTP Code] => ${otpCode}`);
-    console.log('----------------------------------------------------');
+  // 5. Controlled Fallback — ONLY in dev/test or when simulator fallback is explicitly allowed outside production
+  if (fallbackAllowed) {
+    if (isDevOrTest) {
+      console.log(`[WhatsApp Simulator Fallback] OTP for +91 ${cleanPhone}: ${otpCode} (reason: ${lastError || 'no provider configured'})`);
+    }
+    return {
+      success: true,
+      messageId: `server-sim-${Date.now()}`,
+      deliveredVia: 'dev_simulator',
+      devOtp: isDevOrTest ? otpCode : undefined,
+      error: lastError || undefined,
+    };
   }
 
-  const isConfigured = Boolean(gatewayUrl || (metaToken && metaPhoneId) || (ultraInstance && ultraToken));
-
+  // In production or strict mode: report REAL failure honestly!
   return {
-    success: true,
-    messageId: `server-sim-${Date.now()}`,
-    deliveredVia: activeProvider === 'dev_simulator' ? 'dev_simulator' : isConfigured ? 'baileys_gateway' : 'dev_simulator',
-    devOtp: isDevOrTest ? otpCode : undefined,
+    success: false,
+    deliveredVia: activeProvider || 'baileys_gateway',
+    error:
+      lastError ||
+      'WhatsApp OTP delivery gateway is currently disconnected or unconfigured. Please try again later or contact the administrator.',
   };
 }
 
 /**
- * Pings an external Baileys gateway to inspect connection status, latency, and QR pairing availability.
+ * Pings an external Baileys gateway with SSRF URL validation and a Render-friendly timeout.
  */
 export async function pingBaileysGateway(
   gatewayUrl: string,
@@ -264,49 +324,62 @@ export async function pingBaileysGateway(
   qrCode?: string;
   error?: string;
 }> {
+  const validation = validateGatewayUrl(gatewayUrl);
+  if (!validation.valid || !validation.normalized) {
+    return {
+      online: false,
+      status: 'ERROR',
+      latencyMs: 0,
+      error: validation.error || 'Invalid gateway URL',
+    };
+  }
+
   const startTime = Date.now();
-  const cleanUrl = gatewayUrl.replace(/\/$/, '');
+  const cleanUrl = validation.normalized;
+  const headers: Record<string, string> = apiKey
+    ? { Authorization: `Bearer ${apiKey}`, 'x-api-key': apiKey }
+    : {};
 
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4000);
+    const timeout = setTimeout(() => controller.abort(), 15000);
 
-    const res = await fetch(`${cleanUrl}/status`, {
+    let res = await fetch(`${cleanUrl}/status`, {
       method: 'GET',
-      headers: {
-        ...(apiKey ? { Authorization: `Bearer ${apiKey}`, 'x-api-key': apiKey } : {}),
-      },
+      headers,
       signal: controller.signal,
-    }).catch(async () => {
-      // Fallback try /health
-      return fetch(`${cleanUrl}/health`, {
+    }).catch(() => null);
+
+    if (!res || res.status === 401 || res.status === 404) {
+      res = await fetch(`${cleanUrl}/health`, {
         method: 'GET',
-        headers: {
-          ...(apiKey ? { Authorization: `Bearer ${apiKey}`, 'x-api-key': apiKey } : {}),
-        },
+        headers,
         signal: controller.signal,
       });
-    });
+    }
 
     clearTimeout(timeout);
     const latencyMs = Date.now() - startTime;
 
     if (res.ok) {
       const data = await res.json().catch(() => ({}));
+      const connected = data.connected === true || data.status === 'connected' || data.status === 'CONNECTED';
+      const waitingQr =
+        data.status === 'waiting_for_qr_scan' || data.hasQr === true || Boolean(data.qr);
       return {
         online: true,
-        status: data.status || (data.qr ? 'PAIRING_QR_READY' : 'CONNECTED'),
+        status: connected ? 'CONNECTED' : waitingQr ? 'PAIRING_QR_READY' : 'DISCONNECTED',
         latencyMs,
         qrCode: data.qr || undefined,
       };
-    } else {
-      return {
-        online: false,
-        status: 'ERROR',
-        latencyMs,
-        error: `Gateway returned HTTP ${res.status}`,
-      };
     }
+
+    return {
+      online: false,
+      status: 'ERROR',
+      latencyMs,
+      error: `Gateway returned HTTP ${res.status}`,
+    };
   } catch (err: unknown) {
     const latencyMs = Date.now() - startTime;
     const msg = err instanceof Error ? err.message : 'Connection failed';
@@ -314,7 +387,7 @@ export async function pingBaileysGateway(
       online: false,
       status: 'DISCONNECTED',
       latencyMs,
-      error: msg.includes('aborted') ? 'Request timed out after 4000ms' : msg,
+      error: msg.includes('aborted') ? 'Request timed out after 15000ms' : msg,
     };
   }
 }

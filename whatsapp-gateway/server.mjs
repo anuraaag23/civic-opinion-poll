@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
@@ -17,6 +18,29 @@ app.use(express.urlencoded({ extended: true }));
 const PORT = process.env.PORT || 3001;
 const API_KEY = process.env.WHATSAPP_BAILEYS_API_KEY || process.env.API_KEY || '';
 const AUTH_DIR = process.env.AUTH_DIR || path.join(process.cwd(), 'baileys_auth_info');
+
+if (!API_KEY) {
+  console.warn(
+    '[SECURITY WARNING] WHATSAPP_BAILEYS_API_KEY is not set! /status, /qr, /send-message, and /disconnect are unprotected.'
+  );
+}
+
+function isAuthorized(req) {
+  if (!API_KEY) return true;
+  const raw = req.headers.authorization || req.headers['x-api-key'] || req.query?.key || '';
+  const token = String(raw).startsWith('Bearer ') ? String(raw).slice(7).trim() : String(raw).trim();
+  if (!token) return false;
+  const hashA = crypto.createHash('sha256').update(token).digest();
+  const hashB = crypto.createHash('sha256').update(API_KEY).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function requireGatewayAuth(req, res, next) {
+  if (!isAuthorized(req)) {
+    return res.status(401).json({ success: false, error: 'Unauthorized: Valid API key required' });
+  }
+  return next();
+}
 
 let sock = null;
 let isConnected = false;
@@ -97,8 +121,8 @@ async function startWhatsApp() {
   }
 }
 
-// JSON Status Endpoint for polling
-app.get('/status', (req, res) => {
+// JSON Status Endpoint for polling (protected by API key when configured)
+app.get('/status', requireGatewayAuth, (req, res) => {
   res.json({
     success: true,
     connected: isConnected,
@@ -111,19 +135,18 @@ app.get('/status', (req, res) => {
   });
 });
 
-// Backward-compatible health check
+// Public health check (exposes no phone number or QR code)
 app.get('/health', (req, res) => {
   res.json({
     status: isConnected ? 'connected' : 'waiting_for_qr_scan',
     connected: isConnected,
-    phone: connectedUser ? (connectedUser.id || '').split(':')[0] : null,
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
   });
 });
 
-// Interactive Web UI to view QR Code & Monitor Server 24/7
-app.get(['/', '/qr'], (req, res) => {
+// Interactive Web UI to view QR Code & Monitor Server (protected when API_KEY is set)
+app.get(['/', '/qr'], requireGatewayAuth, (req, res) => {
   const phoneFormatted = connectedUser ? (connectedUser.id || '').split(':')[0] : '';
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -384,17 +407,9 @@ app.get(['/', '/qr'], (req, res) => {
   res.send(html);
 });
 
-// Send message endpoint called by Mera-Vote on Vercel
-app.post(['/send-message', '/send-otp'], async (req, res) => {
+// Send message endpoint called by Mera-Vote
+app.post(['/send-message', '/send-otp'], requireGatewayAuth, async (req, res) => {
   const { jid, phoneNumber, message, text, otp, code } = req.body;
-
-  // Optional API key authorization
-  if (API_KEY) {
-    const authHeader = req.headers.authorization || req.headers['x-api-key'];
-    if (authHeader !== API_KEY && authHeader !== `Bearer ${API_KEY}`) {
-      return res.status(401).json({ success: false, error: 'Unauthorized: Invalid API key' });
-    }
-  }
 
   if (!isConnected || !sock) {
     return res.status(503).json({
@@ -425,8 +440,8 @@ app.post(['/send-message', '/send-otp'], async (req, res) => {
   }
 });
 
-// Disconnect / Clear Session Endpoint
-app.post('/disconnect', async (req, res) => {
+// Disconnect / Clear Session Endpoint (protected by API key)
+app.post('/disconnect', requireGatewayAuth, async (req, res) => {
   try {
     if (sock) {
       await sock.logout().catch(() => {});

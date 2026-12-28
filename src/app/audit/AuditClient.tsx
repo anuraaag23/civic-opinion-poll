@@ -189,17 +189,12 @@ export function AuditClient() {
               </button>
             </div>
 
-            {/* Quick Demo Pill */}
-            <div className="flex items-center gap-2 pt-1 flex-wrap text-xs text-[var(--text-tertiary)]">
-              <span>{language === 'hi' ? 'परीक्षण हेतु नमूना:' : 'Quick sample test:'}</span>
-              <button
-                type="button"
-                onClick={() => setReceiptInput('MV-7D3E901F4C68B2A5')}
-                className="font-mono text-[11px] px-2 py-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-glass)] hover:border-[var(--accent)] text-[var(--text-secondary)] transition-colors cursor-pointer"
-              >
-                MV-7D3E901F4C68B2A5
-              </button>
-            </div>
+            {/* Genuine Receipt Note */}
+            <p className="text-xs text-[var(--text-tertiary)] pt-1">
+              {language === 'hi'
+                ? 'मतदान के तुरंत बाद प्राप्त वास्तविक बैलेट रसीद ID (MV-...) दर्ज करें। सभी रसीदें वास्तविक लेजर से जाँची जाती हैं।'
+                : 'Enter the server-issued ballot receipt ID (MV-...) shown after casting your vote. All receipts are checked against the live decoupled ledger.'}
+            </p>
           </form>
 
           {/* Error Message */}

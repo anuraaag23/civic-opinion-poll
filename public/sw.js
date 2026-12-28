@@ -1,8 +1,8 @@
 // Mera Vote — PWA Service Worker
-const CACHE_NAME = 'mera-vote-cache-v1';
+const CACHE_NAME = 'mera-vote-cache-v2';
 const STATIC_ASSETS = [
   '/',
-  '/manifest.json',
+  '/manifest.webmanifest',
   '/meravote-logo.png',
   '/favicon.ico',
   '/icons/icon-192x192.png',

@@ -70,27 +70,28 @@ export async function checkForAutoVerifiedPayment(
         .limit(10);
 
       if (!error && data && data.length > 0) {
-        // If an expected name is provided, match by name
+        // Match by name (require non-empty name match)
         if (expectedName && expectedName.trim()) {
           const cleanExpected = expectedName.trim().toLowerCase();
           const match = data.find(
             (s) =>
-              s.name.toLowerCase().includes(cleanExpected) ||
-              cleanExpected.includes(s.name.toLowerCase())
+              s.name &&
+              (s.name.toLowerCase().includes(cleanExpected) ||
+                cleanExpected.includes(s.name.toLowerCase()))
           );
           if (match) {
             return { verified: true, supporter: match };
           }
         }
-        // Match by amount
+        // Match by exact amount only when explicitly supplied
         if (expectedAmount && expectedAmount > 0) {
           const amountMatch = data.find((s) => Number(s.amount) === Number(expectedAmount));
           if (amountMatch) {
             return { verified: true, supporter: amountMatch };
           }
         }
-        // Fallback: any verified payment in this recent time window
-        return { verified: true, supporter: data[0] };
+        // Do NOT match an unrelated supporter's payment from the same time window
+        return { verified: false };
       }
     } catch (err) {
       console.error('Error polling for auto-verified payment:', err);

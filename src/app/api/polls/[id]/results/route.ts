@@ -15,15 +15,28 @@ export async function GET(
     }
 
     const searchParams = request.nextUrl.searchParams;
+    const breakdown = searchParams.get('breakdown');
+
+    // Return live state-by-state leaders for the interactive India map & Admin dashboard
+    if (breakdown === 'states') {
+      const stateLeaders = await db.getStateVoteSummary(poll.id);
+      return NextResponse.json({
+        success: true,
+        pollId: poll.id,
+        stateLeaders,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
     const rawTimeframe = searchParams.get('timeframe');
-    const monthParam = searchParams.get('month') || '2026-10';
+    const monthParam = searchParams.get('month') || new Date().toISOString().slice(0, 7);
     const timeframe: '7d' | 'month' | 'year' | 'all' =
       rawTimeframe === '7d' || rawTimeframe === 'month' || rawTimeframe === 'year'
         ? rawTimeframe
         : 'all';
+    const stateParam = searchParams.get('state')?.trim().toLowerCase() || undefined;
 
-    const results = await db.getPollResults(poll.id, timeframe, monthParam);
-    const stateParam = searchParams.get('state');
+    const results = await db.getPollResults(poll.id, timeframe, monthParam, stateParam);
 
     if (stateParam && results) {
       const stateParties = getPartiesForState(stateParam);
@@ -48,8 +61,6 @@ export async function GET(
         ...r,
         percentage: stateTotal > 0 ? Number(((r.count / stateTotal) * 100).toFixed(1)) : 0,
       }));
-
-      // Sort descending by count
       recalculated.sort((a, b) => b.count - a.count);
 
       const stateInfo = getStateById(stateParam);
@@ -63,12 +74,13 @@ export async function GET(
         selectedMonth: monthParam,
         timeframeLabelEn: results.timeframe_label_en,
         timeframeLabelHi: results.timeframe_label_hi,
-        pollMonth: results.poll_month || 'October',
-        pollYear: results.poll_year || 2026,
+        pollMonth: results.poll_month,
+        pollYear: results.poll_year,
         pollTitleEn: stateInfo ? `Chief Minister (CM) Poll Results — ${stateInfo.name_en}` : poll.title_en,
         pollTitleHi: stateInfo ? `मुख्यमंत्री (CM) सर्वेक्षण परिणाम — ${stateInfo.name_hi}` : poll.title_hi,
         status: poll.status,
         state: stateInfo || null,
+        stateTracked: true,
       });
     }
 
@@ -81,8 +93,8 @@ export async function GET(
       selectedMonth: monthParam,
       timeframeLabelEn: results?.timeframe_label_en,
       timeframeLabelHi: results?.timeframe_label_hi,
-      pollMonth: results?.poll_month || 'October',
-      pollYear: results?.poll_year || 2026,
+      pollMonth: results?.poll_month,
+      pollYear: results?.poll_year,
       pollTitleEn: poll.title_en,
       pollTitleHi: poll.title_hi,
       status: poll.status,

@@ -1,7 +1,8 @@
 import { MetadataRoute } from 'next';
+import { getSiteUrl } from '@/lib/config/site';
 
 export default function sitemap(): MetadataRoute.Sitemap {
-  const baseUrl = process.env.NEXT_PUBLIC_SITE_URL || 'https://meravote.in';
+  const baseUrl = getSiteUrl();
   const currentDate = new Date().toISOString();
 
   const routes = [
@@ -9,10 +10,14 @@ export default function sitemap(): MetadataRoute.Sitemap {
     '/pm',
     '/cm',
     '/polls',
-    '/polls/poll-national-2029/results',
+    '/polls/pm-election-poll-2029/results',
+    '/polls/cm-state-assembly-poll/results',
+    '/audit',
     '/about',
+    '/how-it-works',
     '/how-to-use',
     '/safety',
+    '/support',
     '/terms',
     '/privacy',
   ];

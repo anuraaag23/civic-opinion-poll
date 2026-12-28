@@ -161,6 +161,10 @@ export interface AuditEvent {
     | 'admin_poll_delete'
     | 'admin_user_created'
     | 'admin_user_deleted'
+    | 'admin_user_updated'
+    | 'admin_logout'
+    | 'data_retention_purge'
+    | 'feedback_updated'
     | 'whatsapp_gateway_updated';
   poll_id?: string;
   timestamp: string;
@@ -227,12 +231,86 @@ export interface DbSupporter {
   created_at?: string;
 }
 
+export type AdminRole = 'super_admin' | 'poll_manager' | 'moderator';
+
 export interface AdminUser {
   id: string;
   loginId: string;
   displayName: string;
-  role: 'super_admin' | 'poll_manager' | 'moderator';
+  role: AdminRole;
   isActive: boolean;
   createdAt: string;
   lastLoginAt?: string;
+}
+
+export interface BallotReceipt {
+  receipt_id: string;
+  poll_id: string;
+  proof_hash: string;
+  created_at: string;
+}
+
+export interface StateVoteLeader {
+  stateCode: string;
+  totalVotes: number;
+  leadingPartyId: string | null;
+  leadingShortName: string | null;
+  leadingColor: string | null;
+  leadingCount: number;
+  leadingPercentage: number;
+  runnerUpPartyId: string | null;
+  runnerUpShortName: string | null;
+  runnerUpColor: string | null;
+  runnerUpCount: number;
+  runnerUpPercentage: number;
+}
+
+export type FeedbackCategory = 'general' | 'bug' | 'privacy' | 'grievance' | 'suggestion';
+export type FeedbackStatus = 'OPEN' | 'RESOLVED' | 'ARCHIVED';
+
+export interface FeedbackMessage {
+  id: string;
+  category: FeedbackCategory;
+  name: string;
+  email?: string | null;
+  message: string;
+  status: FeedbackStatus;
+  adminNote?: string | null;
+  createdAt: string;
+  resolvedAt?: string | null;
+}
+
+export interface RetentionSummary {
+  expiredTokensPurged: number;
+  expiredOtpsPurged: number;
+  expiredRateLimitsPurged: number;
+  expiredRevokedTokensPurged: number;
+  closedPollParticipationPurged: number;
+  executedAt: string;
+  storage: 'supabase+local' | 'local';
+}
+
+export interface SystemDiagnostics {
+  checkedAt: string;
+  supabaseConfigured: boolean;
+  supabaseReachable: boolean;
+  tables: Record<string, { ok: boolean; rowCount?: number | null; error?: string }>;
+  columns: Record<string, { ok: boolean; missing: string[] }>;
+  rpcs: Record<string, { ok: boolean; error?: string }>;
+  gateway: {
+    url: string;
+    online: boolean;
+    status: string;
+    latencyMs?: number;
+    error?: string;
+  };
+  env: Record<string, boolean | string>;
+  lastSupabaseError?: string | null;
+  localLedger: {
+    exists: boolean;
+    participationCount: number;
+    receiptCount: number;
+    auditEventCount: number;
+    totalLocalVotes: number;
+  };
 }

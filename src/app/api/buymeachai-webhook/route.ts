@@ -144,6 +144,10 @@ export async function POST(request: Request) {
         }
       } catch (dbErr) {
         console.error('Supabase write error during webhook:', dbErr);
+        return NextResponse.json(
+          { success: false, error: 'Failed to persist verified donation to database' },
+          { status: 500 }
+        );
       }
     }
 

@@ -1,7 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyUploadedEciSlip } from '@/lib/verification/slip-verifier';
+import { isLegacyVerificationEnabled } from '@/lib/config/site';
 
 export async function POST(request: NextRequest) {
+  if (!isLegacyVerificationEnabled()) {
+    return NextResponse.json(
+      {
+        verified: false,
+        reason: 'SERVICE_UNAVAILABLE',
+        error: 'Legacy voter-slip upload verification is disabled. Please verify using WhatsApp OTP.',
+      },
+      { status: 410 }
+    );
+  }
   try {
     const formData = await request.formData();
     const pollId = formData.get('pollId');

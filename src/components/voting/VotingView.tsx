@@ -11,10 +11,11 @@ import { Lock, AlertCircle, Zap, CheckCircle2 } from 'lucide-react';
 interface VotingViewProps {
   poll: Poll;
   anonymousToken: string;
-  onVoteSuccess: () => void;
+  stateCode?: string;
+  onVoteSuccess: (receipt?: { receiptId?: string; proofHash?: string }) => void;
 }
 
-export function VotingView({ poll, anonymousToken, onVoteSuccess }: VotingViewProps) {
+export function VotingView({ poll, anonymousToken, stateCode, onVoteSuccess }: VotingViewProps) {
   const { t, language } = useI18n();
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
   const [isConfirmationOpen, setIsConfirmationOpen] = useState(false);
@@ -49,6 +50,7 @@ export function VotingView({ poll, anonymousToken, onVoteSuccess }: VotingViewPr
           optionId: selectedOptionId,
           anonymousToken: anonymousToken || 'anonymous-open',
           idempotencyKey,
+          stateCode: stateCode || undefined,
         }),
       });
 
@@ -56,7 +58,7 @@ export function VotingView({ poll, anonymousToken, onVoteSuccess }: VotingViewPr
 
       if (response.ok && data.success) {
         setIsConfirmationOpen(false);
-        onVoteSuccess();
+        onVoteSuccess({ receiptId: data.receiptId, proofHash: data.proofHash });
       } else {
         setSubmitError(data.error || 'Failed to submit response. Please try again.');
       }

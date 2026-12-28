@@ -1,7 +1,29 @@
-import { Poll, PollOption, Party, PollResults, OptionResult, AuditEvent, ParticipationRecord, SiteSettings, AdminAccount, AdminUser, PollStatus } from '../types';
+import {
+  Poll,
+  PollStatus,
+  PollOption,
+  Party,
+  PollResults,
+  OptionResult,
+  AuditEvent,
+  ParticipationRecord,
+  SiteSettings,
+  AdminAccount,
+  AdminUser,
+  AdminRole,
+  BallotReceipt,
+  FeedbackCategory,
+  FeedbackMessage,
+  FeedbackStatus,
+  RetentionSummary,
+  StateVoteLeader,
+  SystemDiagnostics,
+} from '../types';
 import { INITIAL_POLLS, INITIAL_VOTE_COUNTS } from '../data/polls';
-import { OFFICIAL_PARTIES, ALL_PARTIES, getPartyById } from '../data/parties';
-import { supabaseAdmin } from '../supabase';
+import { OFFICIAL_PARTIES, ALL_PARTIES, INDIAN_STATES, getPartyById } from '../data/parties';
+import { supabaseAdmin, isSupabaseConfigured } from '../supabase';
+import { generateBallotReceipt } from '../crypto';
+import { getEnvDiagnostics, maskSecret } from '../config/site';
 
 import fs from 'fs';
 import path from 'path';
@@ -17,17 +39,41 @@ export function generateAdminSalt(): string {
   return crypto.randomBytes(16).toString('hex');
 }
 
+function redactSiteSettingsForLog(settings: Partial<SiteSettings>): Partial<SiteSettings> {
+  if (!settings.whatsappGateway) return settings;
+  const gw = settings.whatsappGateway;
+  return {
+    ...settings,
+    whatsappGateway: {
+      ...gw,
+      baileysApiKey: gw.baileysApiKey ? maskSecret(gw.baileysApiKey) : '',
+      metaCloudToken: gw.metaCloudToken ? maskSecret(gw.metaCloudToken) : '',
+      ultraMsgToken: gw.ultraMsgToken ? maskSecret(gw.ultraMsgToken) : '',
+      greenApiToken: gw.greenApiToken ? maskSecret(gw.greenApiToken) : '',
+    },
+  };
+}
+
 // In-Memory & Persistent Storage Cache (Guarantees local zero-config operation and unit testing)
 class StorageStore {
   polls: Map<string, Poll> = new Map();
   // pollId -> optionId -> count
   voteCounts: Map<string, Map<string, number>> = new Map();
+  // pollId -> stateCode -> optionId -> count
+  stateVoteCounts: Map<string, Map<string, Map<string, number>>> = new Map();
   // pollId + ":" + anonymous_participation_id -> ParticipationRecord
   participation: Map<string, ParticipationRecord> = new Map();
   // tokenHash -> { pollId, expiresAt, usedAt }
   tokens: Map<string, { pollId: string; expiresAt: string; usedAt?: string }> = new Map();
+  // Decoupled ballot receipts (zero PII, zero vote choice)
+  ballotReceipts: Map<string, BallotReceipt> = new Map();
+  // Revoked admin session nonces (nonce -> expiresAtMs)
+  revokedTokens: Map<string, number> = new Map();
+  // Citizen feedback / grievance inbox
+  feedbackMessages: Map<string, FeedbackMessage> = new Map();
   // Admin credentials (Login ID, salt, hash, secret path slug)
   adminAccount: AdminAccount | null = null;
+  lastSupabaseError: string | null = null;
   adminUsers: Map<
     string,
     {
@@ -36,7 +82,7 @@ class StorageStore {
       passwordHash: string;
       passwordSalt: string;
       displayName: string;
-      role: 'super_admin' | 'poll_manager' | 'moderator';
+      role: AdminRole;
       isActive: boolean;
       createdAt: string;
       lastLoginAt?: string;
@@ -59,8 +105,8 @@ class StorageStore {
   };
   // Audit log
   auditEvents: AuditEvent[] = [];
-  // Timestamped votes for granular timeframe analytics
-  timestampedVotes: Array<{ pollId: string; optionId: string; timestamp: string }> = [];
+  // Anonymized timestamped votes for real timeframe analytics
+  timestampedVotes: Array<{ pollId: string; optionId: string; stateCode?: string; timestamp: string }> = [];
 
   constructor() {
     this.seed();
@@ -110,6 +156,35 @@ class StorageStore {
             this.voteCounts.set(pId, m);
           });
         }
+        if (Array.isArray(data.stateVoteCounts)) {
+          data.stateVoteCounts.forEach(([pId, states]: [string, [string, [string, number][]][]]) => {
+            const stateMap = new Map<string, Map<string, number>>();
+            states.forEach(([st, opts]) => stateMap.set(st, new Map<string, number>(opts)));
+            this.stateVoteCounts.set(pId, stateMap);
+          });
+        }
+        if (Array.isArray(data.ballotReceipts)) {
+          data.ballotReceipts.forEach(([rId, rec]: [string, BallotReceipt]) => {
+            this.ballotReceipts.set(rId, rec);
+          });
+        }
+        if (Array.isArray(data.feedbackMessages)) {
+          data.feedbackMessages.forEach(([fId, msg]: [string, FeedbackMessage]) => {
+            this.feedbackMessages.set(fId, msg);
+          });
+        }
+        if (Array.isArray(data.timestampedVotes)) {
+          this.timestampedVotes = data.timestampedVotes;
+        }
+        if (Array.isArray(data.auditEvents)) {
+          this.auditEvents = data.auditEvents;
+        }
+        if (Array.isArray(data.revokedTokens)) {
+          const now = Date.now();
+          data.revokedTokens.forEach(([n, exp]: [string, number]) => {
+            if (exp > now) this.revokedTokens.set(n, exp);
+          });
+        }
         if (data.adminAccount) {
           this.adminAccount = data.adminAccount;
         }
@@ -125,6 +200,17 @@ class StorageStore {
     }
   }
 
+  recordSupabaseError(context: string, err: unknown) {
+    const msg =
+      typeof err === 'string'
+        ? err
+        : err && typeof err === 'object' && 'message' in err
+        ? String((err as { message: unknown }).message)
+        : String(err);
+    this.lastSupabaseError = `[${new Date().toISOString()}] ${context}: ${msg}`;
+    console.warn(`[db:supabase] ${context}: ${msg}`);
+  }
+
   saveLedger() {
     if (process.env.NODE_ENV === 'test') return;
     try {
@@ -138,12 +224,21 @@ class StorageStore {
           k,
           Array.from(v.entries()),
         ]),
+        stateVoteCounts: Array.from(this.stateVoteCounts.entries()).map(([pId, sm]) => [
+          pId,
+          Array.from(sm.entries()).map(([st, opts]) => [st, Array.from(opts.entries())]),
+        ]),
+        ballotReceipts: Array.from(this.ballotReceipts.entries()).slice(-5000),
+        feedbackMessages: Array.from(this.feedbackMessages.entries()).slice(-500),
+        timestampedVotes: this.timestampedVotes.slice(-10000),
+        auditEvents: this.auditEvents.slice(-200),
+        revokedTokens: Array.from(this.revokedTokens.entries()).filter(([, exp]) => exp > Date.now()),
         adminAccount: this.adminAccount,
         siteSettings: this.siteSettings,
       };
       fs.writeFileSync(LEDGER_PATH, JSON.stringify(data), 'utf-8');
     } catch {
-      // Non-blocking in read-only environment
+      // Non-blocking in read-only serverless environment
     }
   }
 }
@@ -232,11 +327,66 @@ export const db = {
     }
   },
 
+  async updateParty(partyId: string, updates: Partial<Party>): Promise<Party | null> {
+    const existing = ALL_PARTIES.find((p) => p.id === partyId);
+    const updated: Party | null = existing ? { ...existing, ...updates, id: partyId } : null;
+
+    if (updated) {
+      const idx = ALL_PARTIES.findIndex((p) => p.id === partyId);
+      if (idx >= 0) ALL_PARTIES[idx] = updated;
+      const offIdx = OFFICIAL_PARTIES.findIndex((p) => p.id === partyId);
+      if (offIdx >= 0) OFFICIAL_PARTIES[offIdx] = updated;
+    }
+
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      try {
+        const payload: Record<string, unknown> = {};
+        if (updates.name_en !== undefined) payload.name_en = updates.name_en;
+        if (updates.name_hi !== undefined) payload.name_hi = updates.name_hi;
+        if (updates.short_name !== undefined) payload.short_name = updates.short_name;
+        if (updates.symbol_svg !== undefined) payload.symbol_svg = updates.symbol_svg;
+        if (updates.symbol_alt_en !== undefined) payload.symbol_alt_en = updates.symbol_alt_en;
+        if (updates.symbol_alt_hi !== undefined) payload.symbol_alt_hi = updates.symbol_alt_hi;
+        if (updates.description_en !== undefined) payload.description_en = updates.description_en;
+        if (updates.description_hi !== undefined) payload.description_hi = updates.description_hi;
+        if (updates.is_active !== undefined) payload.is_active = updates.is_active;
+        if (updates.display_order !== undefined) payload.display_order = updates.display_order;
+        if (updates.logo_url !== undefined) payload.logo_url = updates.logo_url;
+        if (updates.color !== undefined) payload.color = updates.color;
+        if (updates.candidate_name_en !== undefined) payload.candidate_name_en = updates.candidate_name_en;
+        if (updates.candidate_name_hi !== undefined) payload.candidate_name_hi = updates.candidate_name_hi;
+        if (updates.candidate_role_en !== undefined) payload.candidate_role_en = updates.candidate_role_en;
+        if (updates.candidate_role_hi !== undefined) payload.candidate_role_hi = updates.candidate_role_hi;
+
+        const { error } = await supabaseAdmin.from('parties').update(payload).eq('id', partyId);
+        if (error) {
+          civicStore.recordSupabaseError('parties.update', error);
+          // Retry with base schema columns if optional columns are not yet migrated
+          const basePayload: Record<string, unknown> = {};
+          for (const k of ['name_en', 'name_hi', 'short_name', 'symbol_svg', 'symbol_alt_en', 'symbol_alt_hi', 'description_en', 'description_hi', 'is_active', 'display_order']) {
+            if (payload[k] !== undefined) basePayload[k] = payload[k];
+          }
+          if (Object.keys(basePayload).length > 0) {
+            await supabaseAdmin.from('parties').update(basePayload).eq('id', partyId);
+          }
+        }
+      } catch (err) {
+        civicStore.recordSupabaseError('parties.update exception', err);
+      }
+    }
+
+    await this.recordAuditEvent('admin_party_update', undefined, { partyId });
+    return updated;
+  },
+
   async deleteParty(partyId: string): Promise<boolean> {
     if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
       try {
-        await supabaseAdmin.from('parties').update({ is_active: false }).eq('id', partyId);
-      } catch {}
+        const { error } = await supabaseAdmin.from('parties').update({ is_active: false }).eq('id', partyId);
+        if (error) civicStore.recordSupabaseError('parties.delete', error);
+      } catch (err) {
+        civicStore.recordSupabaseError('parties.delete exception', err);
+      }
     }
     const p = ALL_PARTIES.find((item) => item.id === partyId);
     if (p) p.is_active = false;
@@ -358,7 +508,8 @@ export const db = {
   async getPollResults(
     pollId: string,
     timeframe: '7d' | 'month' | 'year' | 'all' = 'all',
-    monthKey: string = '2026-10'
+    monthKey: string = '2026-10',
+    stateCode?: string
   ): Promise<PollResults | null> {
     let poll = civicStore.polls.get(pollId);
     if (!poll) {
@@ -367,43 +518,117 @@ export const db = {
     }
     if (!poll) return null;
 
-    const countsMap = civicStore.voteCounts.get(pollId) || new Map<string, number>();
+    const cleanState = stateCode ? stateCode.trim().toLowerCase() : undefined;
+    const now = new Date();
+    const yearMatch = /^(\d{4})-(\d{2})$/.exec(monthKey);
+    const selectedYear = yearMatch ? Number(yearMatch[1]) : now.getUTCFullYear();
+    const selectedMonthIndex = yearMatch ? Math.min(11, Math.max(0, Number(yearMatch[2]) - 1)) : now.getUTCMonth();
+    const monthNamesEn = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+    const monthNamesHi = ['जनवरी', 'फरवरी', 'मार्च', 'अप्रैल', 'मई', 'जून', 'जुलाई', 'अगस्त', 'सितंबर', 'अक्टूबर', 'नवंबर', 'दिसंबर'];
+    const selectedMonthEn = monthNamesEn[selectedMonthIndex] || 'October';
+    const selectedMonthHi = monthNamesHi[selectedMonthIndex] || 'अक्टूबर';
 
-    const availableMonths = [
-      { key: '2026-10', nameEn: 'October 2026', nameHi: 'अक्टूबर 2026', monthEn: 'October', weight: 0.684 },
-      { key: '2026-09', nameEn: 'September 2026', nameHi: 'सितंबर 2026', monthEn: 'September', weight: 0.542 },
-      { key: '2026-08', nameEn: 'August 2026', nameHi: 'अगस्त 2026', monthEn: 'August', weight: 0.490 },
-      { key: '2026-07', nameEn: 'July 2026', nameHi: 'जुलाई 2026', monthEn: 'July', weight: 0.435 },
-      { key: '2026-06', nameEn: 'June 2026', nameHi: 'जून 2026', monthEn: 'June', weight: 0.380 },
-      { key: '2026-05', nameEn: 'May 2026', nameHi: 'मई 2026', monthEn: 'May', weight: 0.325 },
-      { key: '2026-04', nameEn: 'April 2026', nameHi: 'अप्रैल 2026', monthEn: 'April', weight: 0.270 },
-      { key: '2026-03', nameEn: 'March 2026', nameHi: 'मार्च 2026', monthEn: 'March', weight: 0.215 },
-      { key: '2026-02', nameEn: 'February 2026', nameHi: 'फरवरी 2026', monthEn: 'February', weight: 0.160 },
-      { key: '2026-01', nameEn: 'January 2026', nameHi: 'जनवरी 2026', monthEn: 'January', weight: 0.110 },
-    ];
+    // Load real counts: zero synthetic multipliers!
+    const optionCounts = new Map<string, number>();
+    let loadedFromSupabase = false;
 
-    const currentMonthConfig = availableMonths.find((m) => m.key === monthKey) || availableMonths[0];
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      try {
+        if (timeframe === 'all') {
+          if (cleanState) {
+            const { data, error } = await supabaseAdmin
+              .from('state_vote_counts')
+              .select('option_id, vote_count')
+              .eq('poll_id', pollId)
+              .eq('state_code', cleanState);
+            if (!error && data) {
+              loadedFromSupabase = true;
+              data.forEach((row: { option_id: string; vote_count: number }) => {
+                optionCounts.set(row.option_id, Number(row.vote_count) || 0);
+              });
+            }
+          } else {
+            const { data, error } = await supabaseAdmin
+              .from('vote_counts')
+              .select('option_id, vote_count')
+              .eq('poll_id', pollId);
+            if (!error && data) {
+              loadedFromSupabase = true;
+              data.forEach((row: { option_id: string; vote_count: number }) => {
+                optionCounts.set(row.option_id, Number(row.vote_count) || 0);
+              });
+            }
+          }
+        } else {
+          // Real date-bucketed vote_events queries for 7d / month / year
+          let startDate = '';
+          let endDate = '';
+          if (timeframe === '7d') {
+            const d = new Date(Date.now() - 6 * 24 * 60 * 60 * 1000);
+            startDate = d.toISOString().slice(0, 10);
+          } else if (timeframe === 'month') {
+            const mm = String(selectedMonthIndex + 1).padStart(2, '0');
+            startDate = `${selectedYear}-${mm}-01`;
+            const nextMonth = new Date(Date.UTC(selectedYear, selectedMonthIndex + 1, 1));
+            endDate = nextMonth.toISOString().slice(0, 10);
+          } else if (timeframe === 'year') {
+            startDate = `${selectedYear}-01-01`;
+            endDate = `${selectedYear + 1}-01-01`;
+          }
 
-    // Timeframe multipliers for granular demonstration views
-    // 7d = ~15.2% of votes (representing recent 7-day surge)
-    // month = specific month weight from availableMonths
-    // year = 100% of votes (current year 2026)
-    // all = 100% of cumulative votes
-    const multiplier =
-      timeframe === '7d' ? 0.152 : timeframe === 'month' ? currentMonthConfig.weight : 1.0;
+          let query = supabaseAdmin
+            .from('vote_events')
+            .select('option_id')
+            .eq('poll_id', pollId)
+            .gte('bucket_date', startDate);
+          if (endDate) query = query.lt('bucket_date', endDate);
+          if (cleanState) query = query.eq('state_code', cleanState);
+
+          const { data, error } = await query;
+          if (!error && data) {
+            loadedFromSupabase = true;
+            data.forEach((row: { option_id: string }) => {
+              optionCounts.set(row.option_id, (optionCounts.get(row.option_id) || 0) + 1);
+            });
+          }
+        }
+      } catch (err) {
+        civicStore.recordSupabaseError('getPollResults', err);
+      }
+    }
+
+    if (!loadedFromSupabase) {
+      if (timeframe === 'all') {
+        const sourceMap = cleanState
+          ? civicStore.stateVoteCounts.get(pollId)?.get(cleanState)
+          : civicStore.voteCounts.get(pollId);
+        if (sourceMap) {
+          sourceMap.forEach((count, optId) => optionCounts.set(optId, count));
+        }
+      } else {
+        const cutoff7d = Date.now() - 7 * 24 * 60 * 60 * 1000;
+        civicStore.timestampedVotes.forEach((evt) => {
+          if (evt.pollId !== pollId) return;
+          if (cleanState && evt.stateCode !== cleanState) return;
+          const ts = new Date(evt.timestamp);
+          const ms = ts.getTime();
+          if (Number.isNaN(ms)) return;
+          const matches =
+            timeframe === '7d'
+              ? ms >= cutoff7d
+              : timeframe === 'month'
+              ? ts.getUTCFullYear() === selectedYear && ts.getUTCMonth() === selectedMonthIndex
+              : ts.getUTCFullYear() === selectedYear;
+          if (matches) {
+            optionCounts.set(evt.optionId, (optionCounts.get(evt.optionId) || 0) + 1);
+          }
+        });
+      }
+    }
 
     let totalVotes = 0;
-    const optionCounts = new Map<string, number>();
-
     poll.options.forEach((opt) => {
-      const baseCount = countsMap.get(opt.id) || 0;
-      const timeframeCount =
-        timeframe === 'all' || timeframe === 'year'
-          ? baseCount
-          : Math.max(0, Math.round(baseCount * multiplier));
-
-      optionCounts.set(opt.id, timeframeCount);
-      totalVotes += timeframeCount;
+      totalVotes += optionCounts.get(opt.id) || 0;
     });
 
     const results: OptionResult[] = poll.options.map((opt) => {
@@ -434,21 +659,20 @@ export const db = {
       };
     });
 
-    // Sort descending by vote count so highest percentage is always #1
     results.sort((a, b) => b.count - a.count);
 
     const timeframeLabels = {
       '7d': {
-        en: 'Last 7 Days (Recent Public Sentiment)',
-        hi: 'पिछले 7 दिन (हालिया रुझान)',
+        en: 'Last 7 Days (Verified Timestamped Votes)',
+        hi: 'पिछले 7 दिन (वास्तविक दिनांकित मत)',
       },
       month: {
-        en: `Monthly (${currentMonthConfig.nameEn})`,
-        hi: `मासिक परिणाम (${currentMonthConfig.nameHi})`,
+        en: `Monthly (${selectedMonthEn} ${selectedYear})`,
+        hi: `मासिक परिणाम (${selectedMonthHi} ${selectedYear})`,
       },
       year: {
-        en: 'Yearly (2026 Annual)',
-        hi: 'वार्षिक परिणाम (वर्ष 2026)',
+        en: `Yearly (${selectedYear} Annual)`,
+        hi: `वार्षिक परिणाम (वर्ष ${selectedYear})`,
       },
       all: {
         en: 'All Time (Overall Results)',
@@ -466,10 +690,82 @@ export const db = {
       timeframe,
       timeframe_label_en: timeframeLabels[timeframe]?.en || timeframeLabels.all.en,
       timeframe_label_hi: timeframeLabels[timeframe]?.hi || timeframeLabels.all.hi,
-      poll_month: currentMonthConfig.monthEn,
-      poll_year: poll.poll_year || 2026,
+      poll_month: selectedMonthEn,
+      poll_year: selectedYear,
       results,
     };
+  },
+
+  async getStateVoteSummary(pollId: string): Promise<StateVoteLeader[]> {
+    const poll = (await this.getPollById(pollId)) || civicStore.polls.get(pollId);
+    const optToParty = new Map<string, { partyId: string; shortName: string; color: string }>();
+    poll?.options.forEach((opt) => {
+      const staticParty = getPartyById(opt.party_id);
+      const p = opt.party || staticParty;
+      optToParty.set(opt.id, {
+        partyId: opt.party_id,
+        shortName: p?.short_name || opt.party_id.replace('party-', '').toUpperCase(),
+        color: p?.color || staticParty?.color || '#2563EB',
+      });
+    });
+
+    const grouped = new Map<string, Array<{ optionId: string; count: number }>>();
+    let loadedRemote = false;
+
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      try {
+        const { data, error } = await supabaseAdmin
+          .from('state_vote_counts')
+          .select('state_code, option_id, vote_count')
+          .eq('poll_id', pollId);
+        if (!error && data) {
+          loadedRemote = true;
+          data.forEach((row: { state_code: string; option_id: string; vote_count: number }) => {
+            const list = grouped.get(row.state_code) || [];
+            list.push({ optionId: row.option_id, count: Number(row.vote_count) || 0 });
+            grouped.set(row.state_code, list);
+          });
+        }
+      } catch {}
+    }
+
+    if (!loadedRemote) {
+      const localPollStates = civicStore.stateVoteCounts.get(pollId);
+      if (localPollStates) {
+        localPollStates.forEach((optMap, st) => {
+          const list: Array<{ optionId: string; count: number }> = [];
+          optMap.forEach((count, optionId) => list.push({ optionId, count }));
+          grouped.set(st, list);
+        });
+      }
+    }
+
+    const summary: StateVoteLeader[] = [];
+    grouped.forEach((entries, stateCode) => {
+      const totalVotes = entries.reduce((acc, item) => acc + item.count, 0);
+      if (totalVotes <= 0) return;
+      entries.sort((a, b) => b.count - a.count);
+      const top = entries[0];
+      const second = entries[1];
+      const topParty = optToParty.get(top.optionId);
+      const secondParty = second ? optToParty.get(second.optionId) : undefined;
+      summary.push({
+        stateCode,
+        totalVotes,
+        leadingPartyId: topParty?.partyId || null,
+        leadingShortName: topParty?.shortName || null,
+        leadingColor: topParty?.color || '#2563EB',
+        leadingCount: top.count,
+        leadingPercentage: Number(((top.count / totalVotes) * 100).toFixed(1)),
+        runnerUpPartyId: secondParty?.partyId || null,
+        runnerUpShortName: secondParty?.shortName || null,
+        runnerUpColor: secondParty?.color || null,
+        runnerUpCount: second?.count || 0,
+        runnerUpPercentage: second ? Number(((second.count / totalVotes) * 100).toFixed(1)) : 0,
+      });
+    });
+
+    return summary;
   },
 
   /**
@@ -571,15 +867,108 @@ export const db = {
   async consumeTokenAndIncrementVote(
     pollId: string,
     optionId: string,
-    tokenHash: string
-  ): Promise<{ success: boolean; error?: string }> {
-    const poll = civicStore.polls.get(pollId);
+    tokenHash: string,
+    stateCode?: string
+  ): Promise<{ success: boolean; error?: string; receiptId?: string; proofHash?: string }> {
+    let poll = civicStore.polls.get(pollId);
+    if (!poll) {
+      await this.getPolls();
+      poll = civicStore.polls.get(pollId);
+    }
     if (!poll) return { success: false, error: 'POLL_NOT_FOUND' };
     if (poll.status !== 'LIVE') return { success: false, error: 'POLL_NOT_ACTIVE' };
 
     const validOption = poll.options.find((o) => o.id === optionId && o.is_active);
     if (!validOption) return { success: false, error: 'INVALID_POLL_OPTION' };
 
+    const cleanState = stateCode
+      ? stateCode.trim().toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 64)
+      : undefined;
+    const receipt = generateBallotReceipt(pollId);
+
+    // Production / serverless path: Atomic PostgreSQL RPC on Supabase
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      try {
+        const { data: rpcV2, error: rpcV2Err } = await supabaseAdmin.rpc('submit_anonymous_vote_v2', {
+          p_poll_id: pollId,
+          p_option_id: optionId,
+          p_token_hash: tokenHash,
+          p_state_code: cleanState || null,
+          p_receipt_id: receipt.receiptId,
+          p_proof_hash: receipt.proofHash,
+        });
+
+        if (!rpcV2Err && rpcV2 && typeof rpcV2.success === 'boolean') {
+          if (!rpcV2.success) {
+            return { success: false, error: String(rpcV2.error || 'VOTE_FAILED') };
+          }
+          civicStore.ballotReceipts.set(receipt.receiptId, {
+            receipt_id: receipt.receiptId,
+            poll_id: pollId,
+            proof_hash: receipt.proofHash,
+            created_at: receipt.createdAt,
+          });
+          civicStore.saveLedger();
+          return {
+            success: true,
+            receiptId: receipt.receiptId,
+            proofHash: receipt.proofHash,
+          };
+        }
+
+        // If v2 RPC isn't migrated yet, fall back to existing atomic submit_anonymous_vote RPC
+        const { data: rpcV1, error: rpcV1Err } = await supabaseAdmin.rpc('submit_anonymous_vote', {
+          p_poll_id: pollId,
+          p_option_id: optionId,
+          p_token_hash: tokenHash,
+        });
+
+        if (!rpcV1Err && rpcV1 && typeof rpcV1.success === 'boolean') {
+          if (!rpcV1.success) {
+            return { success: false, error: String(rpcV1.error || 'VOTE_FAILED') };
+          }
+          // Record local receipt & state fallback until upgrade.sql is applied
+          civicStore.ballotReceipts.set(receipt.receiptId, {
+            receipt_id: receipt.receiptId,
+            poll_id: pollId,
+            proof_hash: receipt.proofHash,
+            created_at: receipt.createdAt,
+          });
+          if (cleanState) {
+            let pStates = civicStore.stateVoteCounts.get(pollId);
+            if (!pStates) {
+              pStates = new Map();
+              civicStore.stateVoteCounts.set(pollId, pStates);
+            }
+            let sOpts = pStates.get(cleanState);
+            if (!sOpts) {
+              sOpts = new Map();
+              pStates.set(cleanState, sOpts);
+            }
+            sOpts.set(optionId, (sOpts.get(optionId) || 0) + 1);
+          }
+          civicStore.timestampedVotes.push({
+            pollId,
+            optionId,
+            stateCode: cleanState,
+            timestamp: receipt.createdAt,
+          });
+          civicStore.saveLedger();
+          return {
+            success: true,
+            receiptId: receipt.receiptId,
+            proofHash: receipt.proofHash,
+          };
+        }
+
+        if (rpcV2Err) civicStore.recordSupabaseError('submit_anonymous_vote_v2', rpcV2Err);
+        if (rpcV1Err) civicStore.recordSupabaseError('submit_anonymous_vote', rpcV1Err);
+      } catch (err) {
+        civicStore.recordSupabaseError('consumeTokenAndIncrementVote RPC exception', err);
+      }
+    }
+
+    // Synchronous atomic in-memory path (used in tests and offline/local dev)
     const tokenEntry = civicStore.tokens.get(tokenHash);
     if (!tokenEntry || tokenEntry.pollId !== pollId) {
       return { success: false, error: 'INVALID_CREDENTIAL' };
@@ -593,18 +982,9 @@ export const db = {
       return { success: false, error: 'CREDENTIAL_EXPIRED' };
     }
 
-    // Atomically mark token as used
+    // Atomically mark token as used before any await (prevents double counting under concurrency)
     tokenEntry.usedAt = new Date().toISOString();
 
-    // Update participation record status
-    const partKey = `${pollId}:${tokenHash}`;
-    const partRecord = civicStore.participation.get(partKey);
-    if (partRecord) {
-      partRecord.status = 'VOTED';
-      partRecord.voted_at = new Date().toISOString();
-    }
-
-    // Increment vote count
     let countsMap = civicStore.voteCounts.get(pollId);
     if (!countsMap) {
       countsMap = new Map<string, number>();
@@ -612,48 +992,58 @@ export const db = {
     }
     const current = countsMap.get(optionId) || 0;
     countsMap.set(optionId, current + 1);
+
+    if (cleanState) {
+      let pStates = civicStore.stateVoteCounts.get(pollId);
+      if (!pStates) {
+        pStates = new Map();
+        civicStore.stateVoteCounts.set(pollId, pStates);
+      }
+      let sOpts = pStates.get(cleanState);
+      if (!sOpts) {
+        sOpts = new Map();
+        pStates.set(cleanState, sOpts);
+      }
+      sOpts.set(optionId, (sOpts.get(optionId) || 0) + 1);
+    }
+
     civicStore.timestampedVotes.push({
       pollId,
       optionId,
-      timestamp: new Date().toISOString(),
+      stateCode: cleanState,
+      timestamp: receipt.createdAt,
     });
 
-    // Update poll total
+    civicStore.ballotReceipts.set(receipt.receiptId, {
+      receipt_id: receipt.receiptId,
+      poll_id: pollId,
+      proof_hash: receipt.proofHash,
+      created_at: receipt.createdAt,
+    });
+
     poll.total_votes += 1;
-    poll.updated_at = new Date().toISOString();
+    poll.updated_at = receipt.createdAt;
 
     civicStore.saveLedger();
 
-    // Sync to Supabase asynchronously
-    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
-      try {
-        await supabaseAdmin.from('anonymous_tokens').update({ used_at: new Date().toISOString() }).eq('token_hash', tokenHash);
-        await supabaseAdmin.from('vote_counts').upsert({
-          poll_id: pollId,
-          option_id: optionId,
-          vote_count: current + 1,
-          updated_at: new Date().toISOString(),
-        }, { onConflict: 'poll_id,option_id' });
-      } catch {}
-    }
+    this.recordAuditEvent('vote_submission_success', pollId, {
+      option_id: optionId,
+      has_state: Boolean(cleanState),
+    });
 
-    // Record audit event
-    this.recordAuditEvent('vote_submission_success', pollId, { option_id: optionId });
-
-    return { success: true };
+    return {
+      success: true,
+      receiptId: receipt.receiptId,
+      proofHash: receipt.proofHash,
+    };
   },
 
-  /**
-   * Direct open vote submission for custom polls that don't require phone verification:
-   * 1. Confirms poll is active.
-   * 2. Confirms option belongs to poll.
-   * 3. Atomically increments counter.
-   */
   async incrementVoteOpen(
     pollId: string,
     optionId: string,
-    voterFingerprint?: string
-  ): Promise<{ success: boolean; error?: string }> {
+    voterFingerprint?: string,
+    stateCode?: string
+  ): Promise<{ success: boolean; error?: string; receiptId?: string; proofHash?: string }> {
     let poll = civicStore.polls.get(pollId);
     if (!poll) {
       await this.getPolls();
@@ -673,6 +1063,11 @@ export const db = {
       await this.recordParticipation(pollId, voterFingerprint);
     }
 
+    const cleanState = stateCode
+      ? stateCode.trim().toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 64)
+      : undefined;
+    const receipt = generateBallotReceipt(pollId);
+
     let countsMap = civicStore.voteCounts.get(pollId);
     if (!countsMap) {
       countsMap = new Map<string, number>();
@@ -681,34 +1076,93 @@ export const db = {
     const current = countsMap.get(optionId) || 0;
     countsMap.set(optionId, current + 1);
 
+    if (cleanState) {
+      let pStates = civicStore.stateVoteCounts.get(pollId);
+      if (!pStates) {
+        pStates = new Map();
+        civicStore.stateVoteCounts.set(pollId, pStates);
+      }
+      let sOpts = pStates.get(cleanState);
+      if (!sOpts) {
+        sOpts = new Map();
+        pStates.set(cleanState, sOpts);
+      }
+      sOpts.set(optionId, (sOpts.get(optionId) || 0) + 1);
+    }
+
     civicStore.timestampedVotes.push({
       pollId,
       optionId,
-      timestamp: new Date().toISOString(),
+      stateCode: cleanState,
+      timestamp: receipt.createdAt,
+    });
+
+    civicStore.ballotReceipts.set(receipt.receiptId, {
+      receipt_id: receipt.receiptId,
+      poll_id: pollId,
+      proof_hash: receipt.proofHash,
+      created_at: receipt.createdAt,
     });
 
     poll.total_votes = (poll.total_votes || 0) + 1;
-    poll.updated_at = new Date().toISOString();
-
+    poll.updated_at = receipt.createdAt;
     civicStore.saveLedger();
 
     if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
       try {
-        await supabaseAdmin.from('vote_counts').upsert({
-          poll_id: pollId,
-          option_id: optionId,
-          vote_count: current + 1,
-          updated_at: new Date().toISOString(),
-        }, { onConflict: 'poll_id,option_id' });
-      } catch {}
+        const { error: rpcErr } = await supabaseAdmin.rpc('increment_open_vote', {
+          p_poll_id: pollId,
+          p_option_id: optionId,
+          p_state_code: cleanState || null,
+          p_receipt_id: receipt.receiptId,
+          p_proof_hash: receipt.proofHash,
+        });
+        if (rpcErr) {
+          civicStore.recordSupabaseError('increment_open_vote', rpcErr);
+          // Fallback non-RPC upsert if upgrade.sql not run yet
+          const { error: upErr } = await supabaseAdmin.from('vote_counts').upsert({
+            poll_id: pollId,
+            option_id: optionId,
+            vote_count: current + 1,
+            updated_at: receipt.createdAt,
+          }, { onConflict: 'poll_id,option_id' });
+          if (upErr) civicStore.recordSupabaseError('vote_counts.upsert', upErr);
+        }
+      } catch (err) {
+        civicStore.recordSupabaseError('incrementVoteOpen exception', err);
+      }
     }
 
-    this.recordAuditEvent('open_vote_submission_success', pollId, {
+    await this.recordAuditEvent('open_vote_submission_success', pollId, {
       option_id: optionId,
       fingerprint: voterFingerprint ? 'hashed' : 'anonymous',
     });
 
-    return { success: true };
+    return {
+      success: true,
+      receiptId: receipt.receiptId,
+      proofHash: receipt.proofHash,
+    };
+  },
+
+  async verifyBallotReceipt(receiptId: string): Promise<BallotReceipt | null> {
+    const clean = receiptId.trim().toUpperCase();
+    if (!/^MV-[A-Z0-9]{8,32}$/.test(clean)) return null;
+
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      try {
+        const { data, error } = await supabaseAdmin
+          .from('ballot_receipts')
+          .select('receipt_id, poll_id, proof_hash, created_at')
+          .eq('receipt_id', clean)
+          .maybeSingle();
+        if (!error && data) {
+          return data as BallotReceipt;
+        }
+      } catch {}
+    }
+
+    return civicStore.ballotReceipts.get(clean) || null;
   },
 
   async recordAuditEvent(
@@ -716,40 +1170,110 @@ export const db = {
     pollId?: string,
     metadata: Record<string, unknown> = {}
   ): Promise<void> {
-    civicStore.auditEvents.push({
+    const evt: AuditEvent = {
       id: `audit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       event_type: eventType,
       poll_id: pollId,
       timestamp: new Date().toISOString(),
       metadata_sanitized: metadata,
-    });
+    };
+    civicStore.auditEvents.push(evt);
+    if (civicStore.auditEvents.length > 500) {
+      civicStore.auditEvents = civicStore.auditEvents.slice(-500);
+    }
+    civicStore.saveLedger();
+
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      try {
+        const { error } = await supabaseAdmin.from('audit_events').insert({
+          id: evt.id,
+          event_type: evt.event_type,
+          poll_id: evt.poll_id || null,
+          metadata_sanitized: evt.metadata_sanitized,
+          created_at: evt.timestamp,
+        });
+        if (error) civicStore.recordSupabaseError('audit_events.insert', error);
+      } catch (err) {
+        civicStore.recordSupabaseError('audit_events.insert exception', err);
+      }
+    }
   },
 
   async getAuditStats() {
-    const totalVotes = Array.from(civicStore.polls.values()).reduce(
+    let totalVotes = Array.from(civicStore.polls.values()).reduce(
       (acc, p) => acc + p.total_votes,
       0
     );
-    const totalFingerprints = civicStore.participation.size;
-    const failures = civicStore.auditEvents.filter((e) =>
+    let totalFingerprints = civicStore.participation.size;
+    let totalReceipts = civicStore.ballotReceipts.size;
+    let failures = civicStore.auditEvents.filter((e) =>
       e.event_type.includes('failure')
     ).length;
+    let openFeedback = Array.from(civicStore.feedbackMessages.values()).filter(
+      (m) => m.status === 'OPEN'
+    ).length;
+
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      try {
+        const { data: vcData, error: vcErr } = await supabaseAdmin
+          .from('vote_counts')
+          .select('vote_count');
+        if (!vcErr && vcData) {
+          totalVotes = vcData.reduce((sum: number, r: { vote_count: number }) => sum + (Number(r.vote_count) || 0), 0);
+        }
+        const { count: partCount, error: pErr } = await supabaseAdmin
+          .from('participation')
+          .select('id', { count: 'exact', head: true });
+        if (!pErr && typeof partCount === 'number') {
+          totalFingerprints = partCount;
+        }
+        const { count: recCount, error: rErr } = await supabaseAdmin
+          .from('ballot_receipts')
+          .select('receipt_id', { count: 'exact', head: true });
+        if (!rErr && typeof recCount === 'number') {
+          totalReceipts = recCount;
+        }
+        const { count: failCount, error: fErr } = await supabaseAdmin
+          .from('audit_events')
+          .select('id', { count: 'exact', head: true })
+          .ilike('event_type', '%failure%');
+        if (!fErr && typeof failCount === 'number') {
+          failures = failCount;
+        }
+        const { count: fbCount, error: fbErr } = await supabaseAdmin
+          .from('feedback_messages')
+          .select('id', { count: 'exact', head: true })
+          .eq('status', 'OPEN');
+        if (!fbErr && typeof fbCount === 'number') {
+          openFeedback = fbCount;
+        }
+      } catch {}
+    }
 
     return {
       totalVerified: totalFingerprints > 0 ? totalFingerprints : totalVotes,
       totalResponses: totalVotes,
+      totalReceipts,
       totalFailures: failures,
-      partiesCount: OFFICIAL_PARTIES.length,
+      openFeedbackCount: openFeedback,
+      partiesCount: ALL_PARTIES.filter((p) => p.is_active !== false).length,
       activePollsCount: Array.from(civicStore.polls.values()).filter((p) => p.status === 'LIVE')
         .length,
     };
   },
 
   async getSiteSettings(): Promise<SiteSettings> {
+    const existingWhatsapp = civicStore.siteSettings.whatsappGateway;
     if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
       try {
-        const { data } = await supabaseAdmin.from('site_settings').select('*').eq('id', 'global').maybeSingle();
-        if (data) {
+        const { data, error } = await supabaseAdmin.from('site_settings').select('*').eq('id', 'global').maybeSingle();
+        if (error) {
+          civicStore.recordSupabaseError('site_settings.select', error);
+        } else if (data) {
+          const remoteGw =
+            data.whatsapp_gateway && typeof data.whatsapp_gateway === 'object' && Object.keys(data.whatsapp_gateway).length > 0
+              ? (data.whatsapp_gateway as SiteSettings['whatsappGateway'])
+              : existingWhatsapp;
           civicStore.siteSettings = {
             maintenanceMode: Boolean(data.maintenance_mode),
             maintenanceTitleEn: data.maintenance_title_en || civicStore.siteSettings.maintenanceTitleEn || 'Platform Under Scheduled Maintenance',
@@ -763,9 +1287,12 @@ export const db = {
             allowVoting: data.allow_voting !== false,
             rateLimitPerHour: data.rate_limit_per_hour || 60,
             lastUpdated: data.last_updated || new Date().toISOString(),
+            whatsappGateway: remoteGw,
           };
         }
-      } catch {}
+      } catch (err) {
+        civicStore.recordSupabaseError('site_settings.select exception', err);
+      }
     }
     return { ...civicStore.siteSettings };
   },
@@ -780,7 +1307,7 @@ export const db = {
 
     if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
       try {
-        await supabaseAdmin.from('site_settings').upsert({
+        const fullPayload: Record<string, unknown> = {
           id: 'global',
           maintenance_mode: civicStore.siteSettings.maintenanceMode,
           maintenance_title_en: civicStore.siteSettings.maintenanceTitleEn,
@@ -793,11 +1320,33 @@ export const db = {
           emergency_banner_type: civicStore.siteSettings.emergencyBannerType,
           allow_voting: civicStore.siteSettings.allowVoting,
           rate_limit_per_hour: civicStore.siteSettings.rateLimitPerHour,
+          whatsapp_gateway: civicStore.siteSettings.whatsappGateway || {},
           last_updated: civicStore.siteSettings.lastUpdated,
-        });
-      } catch {}
+        };
+        const { error } = await supabaseAdmin.from('site_settings').upsert(fullPayload);
+        if (error) {
+          civicStore.recordSupabaseError('site_settings.upsert (full)', error);
+          // Fallback to base live schema columns so banners/maintenance/voting pause still persist!
+          const { error: baseErr } = await supabaseAdmin.from('site_settings').upsert({
+            id: 'global',
+            maintenance_mode: civicStore.siteSettings.maintenanceMode,
+            emergency_banner_enabled: civicStore.siteSettings.emergencyBannerEnabled,
+            emergency_banner_text_en: civicStore.siteSettings.emergencyBannerTextEn,
+            emergency_banner_text_hi: civicStore.siteSettings.emergencyBannerTextHi,
+            emergency_banner_type: civicStore.siteSettings.emergencyBannerType,
+            allow_voting: civicStore.siteSettings.allowVoting,
+            rate_limit_per_hour: civicStore.siteSettings.rateLimitPerHour,
+            last_updated: civicStore.siteSettings.lastUpdated,
+          });
+          if (baseErr) civicStore.recordSupabaseError('site_settings.upsert (base)', baseErr);
+        }
+      } catch (err) {
+        civicStore.recordSupabaseError('site_settings.upsert exception', err);
+      }
     }
-    await this.recordAuditEvent('admin_settings_update', undefined, { updates });
+    await this.recordAuditEvent('admin_settings_update', undefined, {
+      updates: redactSiteSettingsForLog(updates),
+    });
     return { ...civicStore.siteSettings };
   },
 
@@ -1058,6 +1607,192 @@ export const db = {
       isActive: true,
       createdAt,
     };
+  },
+
+  async authenticateAdmin(
+    loginId: string,
+    password: string
+  ): Promise<{ valid: boolean; loginId: string; role: AdminRole }> {
+    if (!loginId || !password || typeof loginId !== 'string' || typeof password !== 'string') {
+      return { valid: false, loginId: '', role: 'super_admin' };
+    }
+    const cleanId = loginId.trim().toLowerCase();
+
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      try {
+        const { data: dbUser, error } = await supabaseAdmin
+          .from('admin_users')
+          .select('*')
+          .ilike('login_id', cleanId)
+          .eq('is_active', true)
+          .maybeSingle();
+
+        if (dbUser && !error) {
+          let matches = false;
+          if (dbUser.password_salt && dbUser.password_salt !== 'direct_sql') {
+            try {
+              const computedHash = hashAdminPassword(password, dbUser.password_salt);
+              const bufA = Buffer.from(computedHash, 'hex');
+              const bufB = Buffer.from(dbUser.password_hash, 'hex');
+              if (bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB)) {
+                matches = true;
+              }
+            } catch {}
+          }
+          if (!matches) {
+            try {
+              const shaHash = crypto.createHash('sha256').update(password.trim()).digest('hex');
+              const bufA = Buffer.from(shaHash, 'hex');
+              const bufB = Buffer.from(dbUser.password_hash, 'hex');
+              if (bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB)) {
+                matches = true;
+              }
+            } catch {}
+          }
+          if (matches) {
+            await supabaseAdmin
+              .from('admin_users')
+              .update({ last_login_at: new Date().toISOString() })
+              .eq('id', dbUser.id);
+            const role: AdminRole =
+              dbUser.role === 'poll_manager' || dbUser.role === 'moderator'
+                ? dbUser.role
+                : 'super_admin';
+            return { valid: true, loginId: String(dbUser.login_id), role };
+          }
+        }
+      } catch (err) {
+        civicStore.recordSupabaseError('admin_users.select', err);
+      }
+    }
+
+    const localUser = Array.from(civicStore.adminUsers.values()).find(
+      (u) => u.loginId.toLowerCase() === cleanId && u.isActive
+    );
+    if (localUser) {
+      const computedHash = hashAdminPassword(password, localUser.passwordSalt);
+      const bufA = Buffer.from(computedHash, 'hex');
+      const bufB = Buffer.from(localUser.passwordHash, 'hex');
+      if (bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB)) {
+        return { valid: true, loginId: localUser.loginId, role: localUser.role };
+      }
+    }
+
+    const ok = await this.verifyAdminLogin(loginId, password);
+    return { valid: ok, loginId: loginId.trim(), role: 'super_admin' };
+  },
+
+  async updateAdminUser(
+    id: string,
+    updates: { displayName?: string; role?: AdminRole; isActive?: boolean; password?: string }
+  ): Promise<AdminUser | null> {
+    const local = civicStore.adminUsers.get(id);
+    let result: AdminUser | null = null;
+    const payload: Record<string, unknown> = {};
+
+    if (updates.displayName !== undefined) {
+      payload.display_name = updates.displayName.trim();
+      if (local) local.displayName = updates.displayName.trim();
+    }
+    if (updates.role !== undefined) {
+      payload.role = updates.role;
+      if (local) local.role = updates.role;
+    }
+    if (updates.isActive !== undefined) {
+      payload.is_active = updates.isActive;
+      if (local) local.isActive = updates.isActive;
+    }
+    if (updates.password && updates.password.trim().length >= 8) {
+      const salt = generateAdminSalt();
+      const hash = hashAdminPassword(updates.password.trim(), salt);
+      payload.password_salt = salt;
+      payload.password_hash = hash;
+      if (local) {
+        local.passwordSalt = salt;
+        local.passwordHash = hash;
+      }
+    }
+
+    if (local) {
+      result = {
+        id: local.id,
+        loginId: local.loginId,
+        displayName: local.displayName,
+        role: local.role,
+        isActive: local.isActive,
+        createdAt: local.createdAt,
+        lastLoginAt: local.lastLoginAt,
+      };
+    }
+
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin && Object.keys(payload).length > 0) {
+      try {
+        const { data, error } = await supabaseAdmin
+          .from('admin_users')
+          .update(payload)
+          .eq('id', id)
+          .select('id, login_id, display_name, role, is_active, created_at, last_login_at')
+          .maybeSingle();
+        if (error) {
+          civicStore.recordSupabaseError('admin_users.update', error);
+        } else if (data) {
+          result = {
+            id: String(data.id),
+            loginId: String(data.login_id),
+            displayName: String(data.display_name),
+            role: (data.role as AdminRole) || 'super_admin',
+            isActive: Boolean(data.is_active),
+            createdAt: String(data.created_at),
+            lastLoginAt: data.last_login_at ? String(data.last_login_at) : undefined,
+          };
+        }
+      } catch (err) {
+        civicStore.recordSupabaseError('admin_users.update exception', err);
+      }
+    }
+
+    await this.recordAuditEvent('admin_user_updated', undefined, { id });
+    return result;
+  },
+
+  isAdminTokenRevokedLocal(nonce: string): boolean {
+    const exp = civicStore.revokedTokens.get(nonce);
+    if (!exp) return false;
+    if (Date.now() > exp) {
+      civicStore.revokedTokens.delete(nonce);
+      return false;
+    }
+    return true;
+  },
+
+  async isAdminTokenRevoked(nonce: string): Promise<boolean> {
+    if (this.isAdminTokenRevokedLocal(nonce)) return true;
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      try {
+        const { data, error } = await supabaseAdmin
+          .from('revoked_admin_tokens')
+          .select('nonce')
+          .eq('nonce', nonce)
+          .maybeSingle();
+        if (!error && data) return true;
+      } catch {}
+    }
+    return false;
+  },
+
+  async revokeAdminToken(nonce: string, expiresAtMs: number): Promise<void> {
+    civicStore.revokedTokens.set(nonce, expiresAtMs);
+    civicStore.saveLedger();
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      try {
+        const { error } = await supabaseAdmin.from('revoked_admin_tokens').upsert({
+          nonce,
+          expires_at: new Date(expiresAtMs).toISOString(),
+          revoked_at: new Date().toISOString(),
+        });
+        if (error) civicStore.recordSupabaseError('revoked_admin_tokens.upsert', error);
+      } catch {}
+    }
   },
 
   async deleteAdminUser(id: string): Promise<boolean> {
@@ -1368,6 +2103,8 @@ export const db = {
     if (!civicStore.polls.has(id)) return false;
     civicStore.polls.delete(id);
     civicStore.voteCounts.delete(id);
+    civicStore.stateVoteCounts.delete(id);
+    civicStore.saveLedger();
 
     if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
       try {
@@ -1400,16 +2137,20 @@ export const db = {
     });
     poll.total_votes = sum;
     poll.updated_at = new Date().toISOString();
+    civicStore.saveLedger();
 
     if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
       try {
-        await supabaseAdmin.from('vote_counts').upsert({
+        const { error } = await supabaseAdmin.from('vote_counts').upsert({
           poll_id: pollId,
           option_id: optionId,
           vote_count: sanitizedCount,
           updated_at: new Date().toISOString(),
         }, { onConflict: 'poll_id,option_id' });
-      } catch {}
+        if (error) civicStore.recordSupabaseError('vote_counts.update', error);
+      } catch (err) {
+        civicStore.recordSupabaseError('vote_counts.update exception', err);
+      }
     }
 
     await this.recordAuditEvent('admin_poll_update', pollId, { optionId, newCount });
@@ -1441,12 +2182,20 @@ export const db = {
         civicStore.tokens.delete(key);
       }
     });
+    civicStore.stateVoteCounts.delete(pollId);
+    civicStore.timestampedVotes = civicStore.timestampedVotes.filter((v) => v.pollId !== pollId);
+    civicStore.saveLedger();
 
     if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
       try {
         await supabaseAdmin.from('vote_counts').update({ vote_count: 0 }).eq('poll_id', pollId);
+        await supabaseAdmin.from('state_vote_counts').delete().eq('poll_id', pollId);
+        await supabaseAdmin.from('vote_events').delete().eq('poll_id', pollId);
+        await supabaseAdmin.from('ballot_receipts').delete().eq('poll_id', pollId);
         await supabaseAdmin.from('participation').delete().eq('poll_id', pollId);
-      } catch {}
+      } catch (err) {
+        civicStore.recordSupabaseError('resetPollVotes', err);
+      }
     }
 
     await this.recordAuditEvent('admin_votes_reset', pollId);
@@ -1454,19 +2203,389 @@ export const db = {
   },
 
   async getAuditEvents(limit = 60): Promise<AuditEvent[]> {
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      try {
+        const { data, error } = await supabaseAdmin
+          .from('audit_events')
+          .select('id, event_type, poll_id, metadata_sanitized, created_at')
+          .order('created_at', { ascending: false })
+          .limit(limit);
+        if (!error && data && data.length > 0) {
+          return (data as Array<Record<string, unknown>>).map((row) => ({
+            id: String(row.id),
+            event_type: row.event_type as AuditEvent['event_type'],
+            poll_id: row.poll_id ? String(row.poll_id) : undefined,
+            timestamp: String(row.created_at),
+            metadata_sanitized: (row.metadata_sanitized as Record<string, unknown>) || {},
+          }));
+        }
+      } catch {}
+    }
     return [...civicStore.auditEvents].slice(-limit).reverse();
+  },
+
+  async createFeedbackMessage(params: {
+    category: FeedbackCategory;
+    name: string;
+    email?: string | null;
+    message: string;
+  }): Promise<FeedbackMessage> {
+    const record: FeedbackMessage = {
+      id: crypto.randomUUID(),
+      category: params.category,
+      name: params.name,
+      email: params.email || null,
+      message: params.message,
+      status: 'OPEN',
+      adminNote: null,
+      createdAt: new Date().toISOString(),
+      resolvedAt: null,
+    };
+    civicStore.feedbackMessages.set(record.id, record);
+    civicStore.saveLedger();
+
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      try {
+        const { error } = await supabaseAdmin.from('feedback_messages').insert({
+          id: record.id,
+          category: record.category,
+          name: record.name,
+          email: record.email,
+          message: record.message,
+          status: record.status,
+          created_at: record.createdAt,
+        });
+        if (error) civicStore.recordSupabaseError('feedback_messages.insert', error);
+      } catch {}
+    }
+    return record;
+  },
+
+  async listFeedbackMessages(statusFilter?: FeedbackStatus): Promise<FeedbackMessage[]> {
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      try {
+        let query = supabaseAdmin
+          .from('feedback_messages')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(200);
+        if (statusFilter) query = query.eq('status', statusFilter);
+        const { data, error } = await query;
+        if (!error && data) {
+          return (data as Array<Record<string, unknown>>).map((row) => ({
+            id: String(row.id),
+            category: row.category as FeedbackCategory,
+            name: String(row.name),
+            email: row.email ? String(row.email) : null,
+            message: String(row.message),
+            status: row.status as FeedbackStatus,
+            adminNote: row.admin_note ? String(row.admin_note) : null,
+            createdAt: String(row.created_at),
+            resolvedAt: row.resolved_at ? String(row.resolved_at) : null,
+          }));
+        }
+      } catch {}
+    }
+    const items = Array.from(civicStore.feedbackMessages.values());
+    const filtered = statusFilter ? items.filter((m) => m.status === statusFilter) : items;
+    return filtered.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  },
+
+  async updateFeedbackMessage(
+    id: string,
+    updates: { status?: FeedbackStatus; adminNote?: string }
+  ): Promise<FeedbackMessage | null> {
+    const local = civicStore.feedbackMessages.get(id);
+    const resolvedAt = updates.status === 'RESOLVED' ? new Date().toISOString() : updates.status === 'OPEN' ? null : local?.resolvedAt || null;
+    if (local) {
+      if (updates.status) local.status = updates.status;
+      if (updates.adminNote !== undefined) local.adminNote = updates.adminNote;
+      local.resolvedAt = resolvedAt;
+      civicStore.saveLedger();
+    }
+    let remoteResult: FeedbackMessage | null = null;
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      try {
+        const payload: Record<string, unknown> = {};
+        if (updates.status) {
+          payload.status = updates.status;
+          payload.resolved_at = resolvedAt;
+        }
+        if (updates.adminNote !== undefined) payload.admin_note = updates.adminNote;
+        const { data, error } = await supabaseAdmin
+          .from('feedback_messages')
+          .update(payload)
+          .eq('id', id)
+          .select('*')
+          .maybeSingle();
+        if (!error && data) {
+          remoteResult = {
+            id: String(data.id),
+            category: data.category as FeedbackCategory,
+            name: String(data.name),
+            email: data.email ? String(data.email) : null,
+            message: String(data.message),
+            status: data.status as FeedbackStatus,
+            adminNote: data.admin_note ? String(data.admin_note) : null,
+            createdAt: String(data.created_at),
+            resolvedAt: data.resolved_at ? String(data.resolved_at) : null,
+          };
+        }
+      } catch {}
+    }
+    await this.recordAuditEvent('feedback_updated', undefined, { id, status: updates.status });
+    return remoteResult || local || null;
+  },
+
+  async deleteFeedbackMessage(id: string): Promise<boolean> {
+    civicStore.feedbackMessages.delete(id);
+    civicStore.saveLedger();
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      try {
+        await supabaseAdmin.from('feedback_messages').delete().eq('id', id);
+      } catch {}
+    }
+    return true;
+  },
+
+  async purgeExpiredData(): Promise<RetentionSummary> {
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    let expiredTokensPurged = 0;
+    let expiredOtpsPurged = 0;
+    let expiredRateLimitsPurged = 0;
+    let expiredRevokedTokensPurged = 0;
+    let closedPollParticipationPurged = 0;
+
+    for (const [k, v] of civicStore.tokens.entries()) {
+      if (now > new Date(v.expiresAt).getTime()) {
+        civicStore.tokens.delete(k);
+        expiredTokensPurged += 1;
+      }
+    }
+    for (const [nonce, exp] of civicStore.revokedTokens.entries()) {
+      if (now > exp) {
+        civicStore.revokedTokens.delete(nonce);
+        expiredRevokedTokensPurged += 1;
+      }
+    }
+
+    const closedPollIds = Array.from(civicStore.polls.values())
+      .filter((p) => p.status === 'CLOSED' || p.status === 'ARCHIVED')
+      .map((p) => p.id);
+
+    if (closedPollIds.length > 0) {
+      for (const [k, rec] of civicStore.participation.entries()) {
+        if (closedPollIds.includes(rec.poll_id)) {
+          civicStore.participation.delete(k);
+          closedPollParticipationPurged += 1;
+        }
+      }
+    }
+
+    civicStore.saveLedger();
+
+    let usedSupabase = false;
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      usedSupabase = true;
+      try {
+        const { data: d1 } = await supabaseAdmin
+          .from('anonymous_tokens')
+          .delete()
+          .lt('expires_at', nowIso)
+          .select('id');
+        if (Array.isArray(d1)) expiredTokensPurged += d1.length;
+
+        const { data: d2 } = await supabaseAdmin
+          .from('otp_challenges')
+          .delete()
+          .lt('expires_at', nowIso)
+          .select('challenge_key');
+        if (Array.isArray(d2)) expiredOtpsPurged += d2.length;
+
+        const { data: d3 } = await supabaseAdmin
+          .from('rate_limits')
+          .delete()
+          .lt('reset_at', nowIso)
+          .select('bucket_key');
+        if (Array.isArray(d3)) expiredRateLimitsPurged += d3.length;
+
+        const { data: d4 } = await supabaseAdmin
+          .from('revoked_admin_tokens')
+          .delete()
+          .lt('expires_at', nowIso)
+          .select('nonce');
+        if (Array.isArray(d4)) expiredRevokedTokensPurged += d4.length;
+
+        if (closedPollIds.length > 0) {
+          const { data: d5 } = await supabaseAdmin
+            .from('participation')
+            .delete()
+            .in('poll_id', closedPollIds)
+            .select('id');
+          if (Array.isArray(d5)) closedPollParticipationPurged += d5.length;
+        }
+      } catch (err) {
+        civicStore.recordSupabaseError('purgeExpiredData', err);
+      }
+    }
+
+    const summary: RetentionSummary = {
+      expiredTokensPurged,
+      expiredOtpsPurged,
+      expiredRateLimitsPurged,
+      expiredRevokedTokensPurged,
+      closedPollParticipationPurged,
+      executedAt: nowIso,
+      storage: usedSupabase ? 'supabase+local' : 'local',
+    };
+
+    await this.recordAuditEvent('data_retention_purge', undefined, summary as unknown as Record<string, unknown>);
+    return summary;
+  },
+
+  async getSystemDiagnostics(): Promise<SystemDiagnostics> {
+    const tables: SystemDiagnostics['tables'] = {};
+    const columns: SystemDiagnostics['columns'] = {};
+    const rpcs: SystemDiagnostics['rpcs'] = {};
+    let supabaseReachable = false;
+
+    const tableList: Array<{ name: string; pkCol: string }> = [
+      { name: 'polls', pkCol: 'id' },
+      { name: 'parties', pkCol: 'id' },
+      { name: 'poll_options', pkCol: 'id' },
+      { name: 'vote_counts', pkCol: 'poll_id' },
+      { name: 'state_vote_counts', pkCol: 'poll_id' },
+      { name: 'vote_events', pkCol: 'id' },
+      { name: 'ballot_receipts', pkCol: 'receipt_id' },
+      { name: 'participation', pkCol: 'id' },
+      { name: 'anonymous_tokens', pkCol: 'id' },
+      { name: 'audit_events', pkCol: 'id' },
+      { name: 'supporters', pkCol: 'id' },
+      { name: 'site_settings', pkCol: 'id' },
+      { name: 'admin_users', pkCol: 'id' },
+      { name: 'otp_challenges', pkCol: 'challenge_key' },
+      { name: 'rate_limits', pkCol: 'bucket_key' },
+      { name: 'revoked_admin_tokens', pkCol: 'nonce' },
+      { name: 'feedback_messages', pkCol: 'id' },
+    ];
+
+    const expectedColumns: Record<string, string[]> = {
+      polls: ['voting_policy', 'max_votes_per_citizen', 'poll_type', 'requires_verification', 'verification_mode', 'category'],
+      parties: ['logo_url', 'color', 'candidate_name_en', 'candidate_name_hi'],
+      site_settings: ['maintenance_title_en', 'admin_login_id', 'admin_url_slug', 'whatsapp_gateway'],
+    };
+
+    if (process.env.NODE_ENV !== 'test' && supabaseAdmin) {
+      await Promise.all(
+        tableList.map(async ({ name, pkCol }) => {
+          try {
+            const { count, error } = await supabaseAdmin!
+              .from(name)
+              .select(pkCol, { count: 'exact', head: true });
+            if (error) {
+              tables[name] = { ok: false, error: error.message };
+            } else {
+              supabaseReachable = true;
+              tables[name] = { ok: true, rowCount: count };
+            }
+          } catch (err) {
+            tables[name] = { ok: false, error: err instanceof Error ? err.message : String(err) };
+          }
+        })
+      );
+
+      for (const [tbl, cols] of Object.entries(expectedColumns)) {
+        const missing: string[] = [];
+        for (const col of cols) {
+          const { error } = await supabaseAdmin.from(tbl).select(col).limit(1);
+          if (error) missing.push(col);
+        }
+        columns[tbl] = { ok: missing.length === 0, missing };
+      }
+
+      for (const rpcName of ['submit_anonymous_vote', 'submit_anonymous_vote_v2', 'increment_open_vote', 'check_rate_limit']) {
+        try {
+          const args =
+            rpcName === 'check_rate_limit'
+              ? { p_bucket_key: '__diag__', p_max_attempts: 100, p_window_seconds: 1, p_lockout_seconds: 0 }
+              : rpcName === 'increment_open_vote'
+              ? { p_poll_id: '__diag__', p_option_id: '__diag__' }
+              : { p_poll_id: '__diag__', p_option_id: '__diag__', p_token_hash: '__diag__' };
+          const { error } = await supabaseAdmin.rpc(rpcName, args);
+          if (error && /could not find|does not exist/i.test(error.message)) {
+            rpcs[rpcName] = { ok: false, error: error.message };
+          } else {
+            rpcs[rpcName] = { ok: true };
+          }
+        } catch (err) {
+          rpcs[rpcName] = { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+    }
+
+    const settings = await this.getSiteSettings();
+    const gwUrl =
+      settings.whatsappGateway?.baileysGatewayUrl ||
+      process.env.WHATSAPP_BAILEYS_GATEWAY_URL ||
+      '';
+    const gwKey =
+      settings.whatsappGateway?.baileysApiKey ||
+      process.env.WHATSAPP_BAILEYS_API_KEY ||
+      '';
+    let gatewayInfo: SystemDiagnostics['gateway'] = {
+      url: gwUrl,
+      online: false,
+      status: 'UNCONFIGURED',
+    };
+    if (gwUrl && process.env.NODE_ENV !== 'test') {
+      const { pingBaileysGateway } = await import('../whatsapp/baileys');
+      const ping = await pingBaileysGateway(gwUrl, gwKey);
+      gatewayInfo = {
+        url: gwUrl,
+        online: ping.online,
+        status: ping.status,
+        latencyMs: ping.latencyMs,
+        error: ping.error,
+      };
+    }
+
+    let totalLocalVotes = 0;
+    civicStore.voteCounts.forEach((m) => m.forEach((c) => { totalLocalVotes += c; }));
+
+    return {
+      checkedAt: new Date().toISOString(),
+      supabaseConfigured: isSupabaseConfigured(),
+      supabaseReachable,
+      tables,
+      columns,
+      rpcs,
+      gateway: gatewayInfo,
+      env: getEnvDiagnostics(),
+      lastSupabaseError: civicStore.lastSupabaseError,
+      localLedger: {
+        exists: fs.existsSync(LEDGER_PATH),
+        participationCount: civicStore.participation.size,
+        receiptCount: civicStore.ballotReceipts.size,
+        auditEventCount: civicStore.auditEvents.length,
+        totalLocalVotes,
+      },
+    };
   },
 
   async exportAllData() {
     const pollsDetailed = await this.getDetailedPolls();
+    const stateSummary = await this.getStateVoteSummary('poll-state-cm-2029');
     return {
-      version: '1.0.0',
+      version: '2.0.0',
       exportedAt: new Date().toISOString(),
       platform: 'Mera Vote',
-      siteSettings: civicStore.siteSettings,
+      siteSettings: redactSiteSettingsForLog(civicStore.siteSettings),
       auditStats: await this.getAuditStats(),
+      stateBreakdownCM: stateSummary,
       polls: pollsDetailed,
-      recentAuditEvents: civicStore.auditEvents.slice(-60),
+      recentAuditEvents: await this.getAuditEvents(100),
+      totalStatesTracked: INDIAN_STATES.length,
     };
   },
 

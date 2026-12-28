@@ -48,15 +48,17 @@ export async function GET() {
   } catch (err) {
     console.error('Support GET error:', err);
     return NextResponse.json({
-      success: true,
+      success: false,
+      degraded: true,
       stats: {
-        totalAmountInr: 150,
-        totalCups: 3,
-        supporterCount: 2,
+        totalAmountInr: 0,
+        totalCups: 0,
+        supporterCount: 0,
         lastUpdated: Date.now(),
       },
       supporters: [],
-    });
+      error: 'Unable to load supporter records right now.',
+    }, { status: 503 });
   }
 }
 
@@ -124,15 +126,11 @@ export async function POST(request: NextRequest) {
 
 export async function PATCH(request: NextRequest) {
   try {
-    const ip =
-      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-      request.headers.get('x-real-ip') ||
-      '127.0.0.1';
-
-    if (!checkSupportRateLimit(ip)) {
+    // Security fix: editing supporter records requires admin authorization
+    if (!verifyAdminRequest(request, ['super_admin', 'moderator'])) {
       return NextResponse.json(
-        { success: false, error: 'Too many requests. Please wait a moment.' },
-        { status: 429 }
+        { success: false, error: 'Unauthorized: Administrative access required to modify supporter records.' },
+        { status: 401 }
       );
     }
 

@@ -1,7 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { selfVerificationService } from '@/lib/verification';
+import { isLegacyVerificationEnabled } from '@/lib/config/site';
 
 export async function POST(request: NextRequest) {
+  if (!isLegacyVerificationEnabled()) {
+    return NextResponse.json(
+      {
+        verified: false,
+        reason: 'SERVICE_UNAVAILABLE',
+        error: 'Legacy self-verification endpoint is disabled. Please verify using WhatsApp OTP.',
+      },
+      { status: 410 }
+    );
+  }
   try {
     const body = await request.json();
     const {
@@ -125,7 +136,7 @@ export async function POST(request: NextRequest) {
     });
 
     // Set secure HttpOnly session cookie indicating verification completed
-    response.cookies.set(`civic_verified_${pollId}`, '1', {
+    response.cookies.set(`civic_verified_${cleanPollId}`, '1', {
       httpOnly: true,
       secure: process.env.NODE_ENV === 'production',
       sameSite: 'lax',

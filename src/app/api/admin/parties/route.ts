@@ -108,6 +108,71 @@ export async function POST(request: Request) {
   }
 }
 
+export async function PATCH(request: Request) {
+  try {
+    if (!verifyAdminRequest(request, ['super_admin', 'poll_manager'])) {
+      return NextResponse.json(
+        { success: false, error: 'Unauthorized: Poll Manager or Super Admin access required' },
+        { status: 401 }
+      );
+    }
+
+    const body = await request.json().catch(() => ({}));
+    const {
+      id,
+      name_en,
+      name_hi,
+      short_name,
+      color,
+      logo_url,
+      candidate_name_en,
+      candidate_name_hi,
+      candidate_role_en,
+      candidate_role_hi,
+      is_active,
+      display_order,
+    } = body;
+
+    if (!id || typeof id !== 'string') {
+      return NextResponse.json({ success: false, error: 'Party ID is required' }, { status: 400 });
+    }
+
+    const { sanitizeText, isValidHexColor } = await import('@/lib/utils/sanitize');
+    const updates: Partial<Party> = {};
+    if (typeof name_en === 'string' && name_en.trim()) updates.name_en = sanitizeText(name_en, 80);
+    if (typeof name_hi === 'string' && name_hi.trim()) updates.name_hi = sanitizeText(name_hi, 80);
+    if (typeof short_name === 'string' && short_name.trim()) {
+      updates.short_name = sanitizeText(short_name, 12).toUpperCase().replace(/[^A-Z0-9-]/g, '');
+    }
+    if (typeof color === 'string' && isValidHexColor(color)) updates.color = color.trim();
+    if (typeof logo_url === 'string') {
+      const trimmed = logo_url.trim();
+      if (!trimmed) {
+        updates.logo_url = undefined;
+      } else if (/^(?:\/|https?:\/\/|data:image\/(?:png|jpeg|jpg|webp|svg\+xml);base64,)/i.test(trimmed)) {
+        updates.logo_url = trimmed;
+      }
+    }
+    if (typeof candidate_name_en === 'string') updates.candidate_name_en = sanitizeText(candidate_name_en, 100);
+    if (typeof candidate_name_hi === 'string') updates.candidate_name_hi = sanitizeText(candidate_name_hi, 100);
+    if (typeof candidate_role_en === 'string') updates.candidate_role_en = sanitizeText(candidate_role_en, 80);
+    if (typeof candidate_role_hi === 'string') updates.candidate_role_hi = sanitizeText(candidate_role_hi, 80);
+    if (typeof is_active === 'boolean') updates.is_active = is_active;
+    if (display_order !== undefined && Number.isFinite(Number(display_order))) {
+      updates.display_order = Number(display_order);
+    }
+
+    const updated = await db.updateParty(id, updates);
+    return NextResponse.json({ success: true, party: updated });
+  } catch (err) {
+    console.error('Failed to update party:', err);
+    return NextResponse.json(
+      { success: false, error: 'Failed to update political party' },
+      { status: 500 }
+    );
+  }
+}
+
 export async function DELETE(request: Request) {
   try {
     if (!verifyAdminRequest(request)) {

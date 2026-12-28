@@ -1,31 +1,8 @@
+import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { hashToken, isValidTokenFormat } from '@/lib/crypto';
-
-// Rate limiting for vote submissions: max 30 per 60 seconds per IP
-const voteSubmissions = new Map<string, { count: number; resetAt: number }>();
-
-function checkVoteRateLimit(ip: string): boolean {
-  const now = Date.now();
-  if (voteSubmissions.size > 2000) {
-    for (const [key, val] of voteSubmissions.entries()) {
-      if (now > val.resetAt) voteSubmissions.delete(key);
-    }
-  }
-
-  const entry = voteSubmissions.get(ip);
-  if (!entry || now > entry.resetAt) {
-    voteSubmissions.set(ip, { count: 1, resetAt: now + 60000 });
-    return true;
-  }
-
-  if (entry.count >= 30) {
-    return false;
-  }
-
-  entry.count += 1;
-  return true;
-}
+import { checkRateLimitAsync } from '@/lib/security/rate-limit';
 
 export async function POST(request: NextRequest) {
   try {
@@ -34,15 +11,30 @@ export async function POST(request: NextRequest) {
       request.headers.get('x-real-ip') ||
       '127.0.0.1';
 
-    if (!checkVoteRateLimit(ip)) {
+    const rate = await checkRateLimitAsync(`vote:${ip}`, 30, 60);
+    if (!rate.allowed) {
       return NextResponse.json(
         { success: false, error: 'Rate limit exceeded. Please wait a moment.' },
-        { status: 429 }
+        { status: 429, headers: { 'Retry-After': String(rate.retryAfterSeconds || 60) } }
+      );
+    }
+
+    // Enforce global maintenance / voting-pause controls server-side
+    const siteSettings = await db.getSiteSettings();
+    if (siteSettings.maintenanceMode || siteSettings.allowVoting === false) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: siteSettings.maintenanceMode
+            ? 'Platform is currently under scheduled maintenance. Voting will resume shortly.'
+            : 'Voting is temporarily paused by the administrator.',
+        },
+        { status: 503 }
       );
     }
 
     const body = await request.json();
-    const { pollId, optionId, anonymousToken, idempotencyKey } = body;
+    const { pollId, optionId, anonymousToken, idempotencyKey, stateCode } = body;
 
     if (!pollId || typeof pollId !== 'string' || pollId.length > 80) {
       return NextResponse.json(
@@ -58,7 +50,11 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Check poll verification requirements
+    const cleanState =
+      typeof stateCode === 'string' && stateCode.trim()
+        ? stateCode.trim().toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 64)
+        : undefined;
+
     const poll = await db.getPollById(pollId);
     if (!poll) {
       return NextResponse.json({ success: false, error: 'Poll not found' }, { status: 404 });
@@ -68,28 +64,48 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: false, error: 'This opinion poll is no longer active' }, { status: 400 });
     }
 
-    // If zero verification / open polling is enabled for this poll
+    // Open polling (no phone verification required): use persistent HttpOnly voter cookie token
+    // so shared NAT/CGNAT mobile carriers aren't falsely blocked, while preventing casual repeat votes.
     if (poll.requires_verification === false || poll.verification_mode === 'NONE') {
-      const voterFingerprint = hashToken(`OPEN_POLL:${ip}:${pollId}`);
-      const result = await db.incrementVoteOpen(pollId, optionId, voterFingerprint);
+      const cookieName = `mv_open_${pollId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40)}`;
+      const existingCookie = request.cookies.get(cookieName)?.value;
+      const openDeviceId = existingCookie || crypto.randomBytes(16).toString('hex');
+      const voterFingerprint = hashToken(`OPEN_POLL:${openDeviceId}:${pollId}`);
+
+      const result = await db.incrementVoteOpen(pollId, optionId, voterFingerprint, cleanState);
       if (!result.success) {
         return NextResponse.json(
           {
             success: false,
-            error: result.error === 'ALREADY_VOTED' ? 'You have already voted in this opinion poll.' : (result.error || 'Vote submission failed'),
+            error:
+              result.error === 'ALREADY_VOTED'
+                ? 'You have already voted in this opinion poll.'
+                : result.error || 'Vote submission failed',
           },
           { status: result.error === 'ALREADY_VOTED' ? 409 : 400 }
         );
       }
 
-      return NextResponse.json({
+      const response = NextResponse.json({
         success: true,
         message: 'Vote recorded anonymously without verification',
+        receiptId: result.receiptId,
+        proofHash: result.proofHash,
         idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey.slice(0, 64) : undefined,
       });
+
+      response.cookies.set(cookieName, openDeviceId, {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'lax',
+        path: '/',
+        maxAge: 365 * 24 * 60 * 60,
+      });
+
+      return response;
     }
 
-    // For verified polls: check cryptographic CSPRNG anonymous token
+    // Verified polls: check cryptographic CSPRNG anonymous token
     if (!anonymousToken || !isValidTokenFormat(anonymousToken)) {
       return NextResponse.json(
         { success: false, error: 'Verification required. Please verify via WhatsApp OTP before submitting.' },
@@ -97,11 +113,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Compute cryptographic SHA-256 hash of the anonymous token
     const tokenHash = hashToken(anonymousToken);
-
-    // Execute atomic vote submission transaction
-    const result = await db.consumeTokenAndIncrementVote(pollId, optionId, tokenHash);
+    const result = await db.consumeTokenAndIncrementVote(pollId, optionId, tokenHash, cleanState);
 
     if (!result.success) {
       const statusCode =
@@ -120,6 +133,8 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       success: true,
       message: 'Vote recorded anonymously',
+      receiptId: result.receiptId,
+      proofHash: result.proofHash,
       idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey.slice(0, 64) : undefined,
     });
   } catch {

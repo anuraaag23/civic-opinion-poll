@@ -24,6 +24,7 @@ export function PMClient() {
   const [isLoading, setIsLoading] = useState(true);
   const [step, setStep] = useState<FlowStep>('RULES');
   const [anonymousToken, setAnonymousToken] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState<{ receiptId?: string; proofHash?: string } | null>(null);
 
   useEffect(() => {
     async function loadPMPoll() {
@@ -220,12 +221,21 @@ export function PMClient() {
             <VotingView
               poll={poll}
               anonymousToken={anonymousToken}
-              onVoteSuccess={() => setStep('SUCCESS')}
+              onVoteSuccess={(r) => {
+                if (r) setReceipt(r);
+                setStep('SUCCESS');
+              }}
             />
           )}
 
           {/* FLOW: Step 4 Success State */}
-          {step === 'SUCCESS' && <SuccessState pollSlug={poll.slug} />}
+          {step === 'SUCCESS' && (
+            <SuccessState
+              pollSlug={poll.slug}
+              receiptId={receipt?.receiptId}
+              proofHash={receipt?.proofHash}
+            />
+          )}
 
           {/* FLOW: Step 5 Duplicate State */}
           {step === 'DUPLICATE' && <DuplicateState pollSlug={poll.slug} />}

@@ -6,6 +6,7 @@ import {
   recordAdminAuthFailure,
   clearAdminRateLimit,
 } from '@/lib/auth/admin';
+import { checkRateLimitAsync } from '@/lib/security/rate-limit';
 
 export async function POST(request: NextRequest) {
   try {
@@ -14,18 +15,20 @@ export async function POST(request: NextRequest) {
       request.headers.get('x-real-ip') ||
       '127.0.0.1';
 
-    // 1. Enforce strict rate-limiting / brute-force lockout
-    const rateLimit = checkAdminRateLimit(ip);
-    if (!rateLimit.allowed) {
+    // Shared DB-backed + local rate limit check
+    const sharedLimit = await checkRateLimitAsync(`admin_auth:${ip}`, 5, 900, 900);
+    const localLimit = checkAdminRateLimit(ip);
+    if (!sharedLimit.allowed || !localLimit.allowed) {
+      const retry = Math.max(sharedLimit.retryAfterSeconds || 0, localLimit.retryAfterSeconds || 900);
       return NextResponse.json(
         {
           success: false,
-          error: `Too many failed attempts. Administrative access locked. Please retry in ${rateLimit.retryAfterSeconds} seconds.`,
+          error: `Too many failed attempts. Administrative access locked. Please retry in ${retry} seconds.`,
         },
         {
           status: 429,
           headers: {
-            'Retry-After': String(rateLimit.retryAfterSeconds || 900),
+            'Retry-After': String(retry),
           },
         }
       );
@@ -34,15 +37,17 @@ export async function POST(request: NextRequest) {
     const body = await request.json().catch(() => ({}));
     const { loginId, password, passcode } = body;
 
-    let isValid = false;
+    let authResult: { valid: boolean; loginId: string; role: 'super_admin' | 'poll_manager' | 'moderator' } = {
+      valid: false,
+      loginId: '',
+      role: 'super_admin',
+    };
 
-    // A) If Login ID and Password provided:
     if (loginId && password && typeof loginId === 'string' && typeof password === 'string') {
-      isValid = await db.verifyAdminLogin(loginId.trim(), password);
+      authResult = await db.authenticateAdmin(loginId.trim(), password);
     } else if (passcode && typeof passcode === 'string') {
-      // B) Passcode-only fallback (checks against default or primary admin account)
       const account = await db.getAdminAccount();
-      isValid = await db.verifyAdminLogin(account.loginId, passcode);
+      authResult = await db.authenticateAdmin(account.loginId, passcode);
     } else {
       return NextResponse.json(
         { success: false, error: 'Login ID and password are required' },
@@ -50,42 +55,47 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 2. Successful authentication
-    if (isValid) {
+    if (authResult.valid) {
       clearAdminRateLimit(ip);
 
       await db.recordAuditEvent('admin_login', undefined, {
         timestamp: new Date().toISOString(),
-        loginId: loginId || 'admin',
+        loginId: authResult.loginId || 'admin',
+        role: authResult.role,
         success: true,
       });
 
-      const sessionToken = createAdminSessionToken();
+      const sessionToken = createAdminSessionToken({
+        loginId: authResult.loginId,
+        adminRole: authResult.role,
+      });
 
       const response = NextResponse.json({
         success: true,
         message: 'Authenticated successfully',
         token: sessionToken,
+        user: {
+          loginId: authResult.loginId,
+          role: authResult.role,
+        },
       });
 
-      // Set secure HttpOnly session cookie
       response.cookies.set('meravote_admin_token', sessionToken, {
         httpOnly: true,
         secure: process.env.NODE_ENV === 'production',
         sameSite: 'lax',
         path: '/',
-        maxAge: 4 * 60 * 60, // 4 hours
+        maxAge: 4 * 60 * 60,
       });
 
       return response;
     }
 
-    // 3. Failed attempt: Record failure & increment brute-force counter
     recordAdminAuthFailure(ip);
 
     await db.recordAuditEvent('admin_login', undefined, {
       timestamp: new Date().toISOString(),
-      loginId: loginId || 'unknown',
+      loginId: typeof loginId === 'string' ? loginId.slice(0, 60) : 'unknown',
       success: false,
     });
 

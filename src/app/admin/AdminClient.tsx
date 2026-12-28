@@ -60,6 +60,12 @@ import {
   Terminal,
 } from 'lucide-react';
 import { translateEnToHi, translateHiToEn } from '@/lib/utils/translation';
+import {
+  AdminAuditTab,
+  AdminFeedbackTab,
+  AdminHealthTab,
+  EditPartyModal,
+} from '@/components/admin/AdminExtraTabs';
 
 interface DetailedPoll extends Poll {
   optionResults?: OptionResult[];
@@ -92,7 +98,9 @@ export function AdminClient() {
   } | null>(null);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newAdminLoginId, setNewAdminLoginId] = useState('');
+  const [newAdminPathSlug, setNewAdminPathSlug] = useState('');
   const [newAdminPassword, setNewAdminPassword] = useState('');
+  const [editingParty, setEditingParty] = useState<Party | null>(null);
   const [confirmAdminPassword, setConfirmAdminPassword] = useState('');
   const [isUpdatingAccount, setIsUpdatingAccount] = useState(false);
   const [accountUpdateSuccess, setAccountUpdateSuccess] = useState<string | null>(null);
@@ -110,7 +118,7 @@ export function AdminClient() {
 
   // Active Tab
   const [activeTab, setActiveTab] = useState<
-    'overview' | 'polls' | 'whatsapp' | 'settings' | 'supporters' | 'parties' | 'export'
+    'overview' | 'polls' | 'whatsapp' | 'settings' | 'supporters' | 'parties' | 'audit' | 'feedback' | 'health' | 'export'
   >('overview');
 
   // Core Data
@@ -199,7 +207,7 @@ export function AdminClient() {
     latencyMs?: number;
     qrCode?: string;
     error?: string;
-    details?: any;
+    details?: Record<string, string | number | boolean | null | undefined>;
   } | null>(null);
   const [testPhone, setTestPhone] = useState('');
   const [isTestingDispatch, setIsTestingDispatch] = useState(false);
@@ -283,6 +291,7 @@ export function AdminClient() {
         if (d.success && d.data) {
           setAccountInfo(d.data);
           setNewAdminLoginId(d.data.loginId);
+          setNewAdminPathSlug(d.data.adminPathSlug || 'admin-ctrl-pnl');
         }
       }
 
@@ -397,7 +406,10 @@ export function AdminClient() {
     }
   };
 
-  const handleSignOut = () => {
+  const handleSignOut = async () => {
+    try {
+      await fetch('/api/admin/logout', { method: 'POST' });
+    } catch {}
     sessionStorage.removeItem('meravote_admin_auth');
     sessionStorage.removeItem('meravote_admin_token');
     setIsAuthenticated(false);
@@ -446,6 +458,7 @@ export function AdminClient() {
           currentPassword,
           newLoginId: newAdminLoginId.trim() || undefined,
           newPassword: newAdminPassword || undefined,
+          newAdminPathSlug: newAdminPathSlug.trim() || undefined,
         }),
       });
       const data = await res.json();
@@ -461,6 +474,7 @@ export function AdminClient() {
         if (data.data) {
           setAccountInfo(data.data);
           setNewAdminLoginId(data.data.loginId);
+          setNewAdminPathSlug(data.data.adminPathSlug || 'admin-ctrl-pnl');
         }
       } else {
         setAccountUpdateError(data.error || 'Failed to update credentials');
@@ -1344,6 +1358,9 @@ export function AdminClient() {
           { id: 'settings', label: language === 'hi' ? 'साइट सेटिंग्स एवं अलर्ट' : 'Site Controls', icon: Settings },
           { id: 'supporters', label: language === 'hi' ? 'चाय समर्थक समीक्षाएँ' : 'Chai Supporters', icon: Coffee },
           { id: 'parties', label: language === 'hi' ? 'मान्यता प्राप्त दल' : 'Official Parties', icon: Layers },
+          { id: 'audit', label: language === 'hi' ? 'ऑडिट लॉग एवं रसीद' : 'Audit & Receipts', icon: ShieldCheck },
+          { id: 'feedback', label: language === 'hi' ? 'संदेश एवं शिकायतें' : 'Feedback Inbox', icon: Bell },
+          { id: 'health', label: language === 'hi' ? 'सिस्टम स्वास्थ्य एवं डेटा' : 'System Health', icon: Activity },
           { id: 'export', label: language === 'hi' ? 'डेटा बैकअप' : 'Export & Backup', icon: Download },
         ].map((tab) => {
           const Icon = tab.icon;
@@ -3109,6 +3126,22 @@ export function AdminClient() {
                     </div>
                   </div>
 
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-[var(--text-secondary)] uppercase tracking-wider block">
+                      Secret Admin URL Slug (Enforced by Middleware)
+                    </label>
+                    <input
+                      type="text"
+                      value={newAdminPathSlug}
+                      onChange={(e) => setNewAdminPathSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))}
+                      placeholder="admin-ctrl-pnl"
+                      className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-glass)] text-xs text-[var(--text-primary)] font-mono"
+                    />
+                    <span className="text-[10px] text-[var(--text-tertiary)] block">
+                      Active path: <code className="font-mono">/{newAdminPathSlug || accountInfo?.adminPathSlug || 'admin-ctrl-pnl'}</code> (old path returns 404 within 60s)
+                    </span>
+                  </div>
+
                   {accountUpdateSuccess && (
                     <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 text-xs flex items-center gap-2">
                       <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -3317,14 +3350,54 @@ export function AdminClient() {
                           </span>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteAdminUser(u.id, u.loginId)}
-                        className="p-1.5 rounded-lg text-red-400 hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
-                        title="Delete administrator"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <select
+                          value={u.role}
+                          onChange={async (e) => {
+                            const res = await fetch('/api/admin/users', {
+                              method: 'PATCH',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ id: u.id, role: e.target.value }),
+                            });
+                            if (res.ok) {
+                              showToast(`Updated role for ${u.loginId}`);
+                              fetchAdminUsers();
+                            }
+                          }}
+                          className="px-2 py-1 rounded-lg bg-[var(--bg-primary)] border border-[var(--border-glass)] text-[10px] font-bold"
+                        >
+                          <option value="super_admin">super_admin</option>
+                          <option value="poll_manager">poll_manager</option>
+                          <option value="moderator">moderator</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const res = await fetch('/api/admin/users', {
+                              method: 'PATCH',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ id: u.id, isActive: !u.isActive }),
+                            });
+                            if (res.ok) {
+                              showToast(`${u.loginId} ${u.isActive ? 'disabled' : 'enabled'}`);
+                              fetchAdminUsers();
+                            }
+                          }}
+                          className={`px-2 py-1 rounded-lg text-[10px] font-bold cursor-pointer ${
+                            u.isActive ? 'bg-emerald-500/10 text-emerald-500' : 'bg-amber-500/10 text-amber-500'
+                          }`}
+                        >
+                          {u.isActive ? 'Active' : 'Disabled'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteAdminUser(u.id, u.loginId)}
+                          className="p-1.5 rounded-lg text-red-400 hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
+                          title="Delete administrator"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -3531,16 +3604,26 @@ export function AdminClient() {
                         </div>
                       </div>
 
-                      {!isBuiltIn && (
+                      <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
-                          onClick={() => handleDeleteParty(party.id)}
-                          className="opacity-70 group-hover:opacity-100 p-1.5 rounded-lg text-red-500 hover:bg-red-500/10 transition-all cursor-pointer shrink-0"
-                          title="Delete / Deactivate Party"
+                          onClick={() => setEditingParty(party)}
+                          className="opacity-70 group-hover:opacity-100 p-1.5 rounded-lg text-[var(--accent)] hover:bg-[var(--accent-soft)] transition-all cursor-pointer"
+                          title="Edit Party"
                         >
-                          <Trash2 className="w-4 h-4" />
+                          <Edit3 className="w-4 h-4" />
                         </button>
-                      )}
+                        {!isBuiltIn && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteParty(party.id)}
+                            className="opacity-70 group-hover:opacity-100 p-1.5 rounded-lg text-red-500 hover:bg-red-500/10 transition-all cursor-pointer"
+                            title="Delete / Deactivate Party"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -3569,6 +3652,31 @@ export function AdminClient() {
             </div>
           </GlassCard>
         </div>
+      )}
+
+      {/* TAB: AUDIT LOGS & RECEIPT LEDGER */}
+      {activeTab === 'audit' && (
+        <AdminAuditTab auditEvents={auditEvents} onRefresh={fetchAllData} />
+      )}
+
+      {/* TAB: FEEDBACK & GRIEVANCE INBOX */}
+      {activeTab === 'feedback' && (
+        <AdminFeedbackTab showToast={showToast} />
+      )}
+
+      {/* TAB: SYSTEM HEALTH, SCHEMA & RETENTION */}
+      {activeTab === 'health' && (
+        <AdminHealthTab showToast={showToast} />
+      )}
+
+      {/* EDIT PARTY MODAL */}
+      {editingParty && (
+        <EditPartyModal
+          party={editingParty}
+          onClose={() => setEditingParty(null)}
+          onSaved={fetchAllData}
+          showToast={showToast}
+        />
       )}
 
       {/* TAB 6: DATA EXPORT & AUDIT BACKUP */}

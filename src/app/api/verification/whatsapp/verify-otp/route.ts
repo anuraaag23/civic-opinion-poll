@@ -1,10 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { normalizePhone, generateParticipationFingerprint, generateAnonymousToken } from '@/lib/crypto';
-import { verifyOtp } from '@/lib/verification/otp';
+import { verifyOtpAsync } from '@/lib/verification/otp';
 
 export async function POST(request: NextRequest) {
   try {
+    const siteSettings = await db.getSiteSettings();
+    if (siteSettings.maintenanceMode || siteSettings.allowVoting === false) {
+      return NextResponse.json(
+        {
+          verified: false,
+          reason: 'SERVICE_UNAVAILABLE',
+          error: siteSettings.maintenanceMode
+            ? 'Platform is currently under scheduled maintenance.'
+            : 'Voting is temporarily paused by the administrator.',
+        },
+        { status: 503 }
+      );
+    }
+
     const body = await request.json();
     const {
       pollId,
@@ -54,8 +68,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Verify OTP against store
-    const otpValidation = verifyOtp(normalized, cleanPollId, otpCode);
+    // Verify OTP against serverless-safe store (constant-time hash comparison)
+    const otpValidation = await verifyOtpAsync(normalized, cleanPollId, otpCode);
     if (!otpValidation.success) {
       await db.recordAuditEvent('self_verification_failure', cleanPollId, {
         reason: 'INVALID_OTP',

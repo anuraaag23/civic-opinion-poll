@@ -1,20 +1,47 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { verifyAdminRequest } from '@/lib/auth/admin';
+import { verifyAdminRequestAsync } from '@/lib/auth/admin';
 import { sendWhatsAppOtp, pingBaileysGateway } from '@/lib/whatsapp/baileys';
 import { WhatsAppGatewayConfig } from '@/lib/types';
+import { isMaskedSecret, maskSecret, validateGatewayUrl } from '@/lib/config/site';
+
+function maskGatewayResponse(gw: WhatsAppGatewayConfig) {
+  return {
+    provider: gw.provider || 'baileys_gateway',
+    baileysGatewayUrl: gw.baileysGatewayUrl || '',
+    baileysApiKey: maskSecret(gw.baileysApiKey),
+    hasBaileysApiKey: Boolean(gw.baileysApiKey),
+    metaCloudToken: maskSecret(gw.metaCloudToken),
+    hasMetaCloudToken: Boolean(gw.metaCloudToken),
+    metaPhoneNumberId: gw.metaPhoneNumberId || '',
+    ultraMsgInstanceId: gw.ultraMsgInstanceId || '',
+    ultraMsgToken: maskSecret(gw.ultraMsgToken),
+    hasUltraMsgToken: Boolean(gw.ultraMsgToken),
+    greenApiInstanceId: gw.greenApiInstanceId || '',
+    greenApiToken: maskSecret(gw.greenApiToken),
+    hasGreenApiToken: Boolean(gw.greenApiToken),
+    senderPhone: gw.senderPhone || '',
+    fallbackToSimulator: gw.fallbackToSimulator !== false,
+    status: gw.status || 'STANDBY',
+    lastPing: gw.lastPing,
+  };
+}
 
 export async function GET(request: NextRequest) {
   try {
-    if (!verifyAdminRequest(request)) {
-      return NextResponse.json({ success: false, error: 'Unauthorized: Admin authentication required' }, { status: 401 });
+    const auth = await verifyAdminRequestAsync(request, ['super_admin']);
+    if (!auth.ok) {
+      return NextResponse.json(
+        { success: false, error: auth.status === 403 ? 'Forbidden: Super Admin access required' : 'Unauthorized: Admin authentication required' },
+        { status: auth.status }
+      );
     }
 
     const { searchParams } = new URL(request.url);
     const action = searchParams.get('action');
 
     const siteSettings = await db.getSiteSettings();
-    const gw = siteSettings.whatsappGateway || {
+    const gw: WhatsAppGatewayConfig = siteSettings.whatsappGateway || {
       provider: 'baileys_gateway',
       baileysGatewayUrl: process.env.WHATSAPP_BAILEYS_GATEWAY_URL || '',
       baileysApiKey: process.env.WHATSAPP_BAILEYS_API_KEY || '',
@@ -22,11 +49,9 @@ export async function GET(request: NextRequest) {
       status: 'STANDBY',
     };
 
-    // If ping action requested:
     if (action === 'ping') {
       const targetProvider = (searchParams.get('provider') || gw.provider || 'baileys_gateway') as WhatsAppGatewayConfig['provider'];
 
-      // A) Simulator Ping
       if (targetProvider === 'dev_simulator') {
         return NextResponse.json({
           success: true,
@@ -39,10 +64,13 @@ export async function GET(request: NextRequest) {
         });
       }
 
-      // B) Meta WhatsApp Cloud API Ping (Option C)
       if (targetProvider === 'meta_cloud_api') {
         const metaPhoneId = searchParams.get('metaPhoneNumberId') || gw.metaPhoneNumberId || process.env.WHATSAPP_PHONE_NUMBER_ID;
-        const metaToken = searchParams.get('metaCloudToken') || gw.metaCloudToken || process.env.WHATSAPP_CLOUD_API_TOKEN;
+        const paramToken = searchParams.get('metaCloudToken');
+        const metaToken =
+          paramToken && !isMaskedSecret(paramToken)
+            ? paramToken
+            : gw.metaCloudToken || process.env.WHATSAPP_CLOUD_API_TOKEN;
 
         if (!metaPhoneId || !metaToken) {
           return NextResponse.json({
@@ -57,7 +85,10 @@ export async function GET(request: NextRequest) {
 
         const startTime = Date.now();
         try {
-          const res = await fetch(`https://graph.facebook.com/v20.0/${metaPhoneId}?access_token=${metaToken}`);
+          // Use Authorization Bearer header instead of query string to avoid leaking tokens in logs
+          const res = await fetch(`https://graph.facebook.com/v20.0/${encodeURIComponent(metaPhoneId)}`, {
+            headers: { Authorization: `Bearer ${metaToken}` },
+          });
           const latencyMs = Date.now() - startTime;
           if (res.ok) {
             const data = await res.json();
@@ -74,18 +105,17 @@ export async function GET(request: NextRequest) {
                 },
               },
             });
-          } else {
-            const err = await res.json().catch(() => ({}));
-            return NextResponse.json({
-              success: true,
-              ping: {
-                online: false,
-                status: 'META_API_ERROR',
-                latencyMs,
-                error: err.error?.message || `Meta API HTTP ${res.status}`,
-              },
-            });
           }
+          const err = await res.json().catch(() => ({}));
+          return NextResponse.json({
+            success: true,
+            ping: {
+              online: false,
+              status: 'META_API_ERROR',
+              latencyMs,
+              error: err.error?.message || `Meta API HTTP ${res.status}`,
+            },
+          });
         } catch (err: unknown) {
           return NextResponse.json({
             success: true,
@@ -99,9 +129,12 @@ export async function GET(request: NextRequest) {
         }
       }
 
-      // C) Baileys Self-Hosted Gateway Ping (Option B & A)
       const targetUrl = searchParams.get('url') || gw.baileysGatewayUrl || process.env.WHATSAPP_BAILEYS_GATEWAY_URL;
-      const targetKey = searchParams.get('key') || gw.baileysApiKey || process.env.WHATSAPP_BAILEYS_API_KEY;
+      const paramKey = searchParams.get('key');
+      const targetKey =
+        paramKey && !isMaskedSecret(paramKey)
+          ? paramKey
+          : gw.baileysApiKey || process.env.WHATSAPP_BAILEYS_API_KEY;
 
       if (!targetUrl) {
         return NextResponse.json({
@@ -110,31 +143,28 @@ export async function GET(request: NextRequest) {
         });
       }
 
-      const pingResult = await pingBaileysGateway(targetUrl, targetKey);
+      const validation = validateGatewayUrl(targetUrl);
+      if (!validation.valid) {
+        return NextResponse.json({
+          success: true,
+          ping: { online: false, status: 'ERROR', error: validation.error || 'Blocked gateway URL' },
+        });
+      }
+
+      const pingResult = await pingBaileysGateway(validation.normalized!, targetKey);
       return NextResponse.json({
         success: true,
         ping: pingResult,
       });
     }
 
-    // Return current settings
     return NextResponse.json({
       success: true,
       data: {
-        provider: gw.provider || 'baileys_gateway',
-        baileysGatewayUrl: gw.baileysGatewayUrl || '',
-        baileysApiKey: gw.baileysApiKey || '',
-        metaCloudToken: gw.metaCloudToken || '',
-        metaPhoneNumberId: gw.metaPhoneNumberId || '',
-        ultraMsgInstanceId: gw.ultraMsgInstanceId || '',
-        ultraMsgToken: gw.ultraMsgToken || '',
-        greenApiInstanceId: gw.greenApiInstanceId || '',
-        greenApiToken: gw.greenApiToken || '',
-        senderPhone: gw.senderPhone || '',
-        fallbackToSimulator: gw.fallbackToSimulator !== false,
-        status: gw.status || 'STANDBY',
+        ...maskGatewayResponse(gw),
         envFallbacks: {
           hasBaileysEnvUrl: Boolean(process.env.WHATSAPP_BAILEYS_GATEWAY_URL || process.env.WHATSAPP_BAILEYS_API_URL),
+          hasBaileysEnvKey: Boolean(process.env.WHATSAPP_BAILEYS_API_KEY || process.env.BAILEYS_API_KEY),
           hasMetaEnvToken: Boolean(process.env.WHATSAPP_CLOUD_API_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID),
           hasUltraMsgEnv: Boolean(process.env.WHATSAPP_ULTRAMSG_INSTANCE_ID && process.env.WHATSAPP_ULTRAMSG_TOKEN),
           hasGreenApiEnv: Boolean(process.env.WHATSAPP_GREENAPI_ID_INSTANCE && process.env.WHATSAPP_GREENAPI_API_TOKEN),
@@ -149,8 +179,12 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    if (!verifyAdminRequest(request)) {
-      return NextResponse.json({ success: false, error: 'Unauthorized: Admin authentication required' }, { status: 401 });
+    const auth = await verifyAdminRequestAsync(request, ['super_admin']);
+    if (!auth.ok) {
+      return NextResponse.json(
+        { success: false, error: auth.status === 403 ? 'Forbidden: Super Admin access required' : 'Unauthorized: Admin authentication required' },
+        { status: auth.status }
+      );
     }
 
     const body = await request.json();
@@ -168,18 +202,44 @@ export async function POST(request: NextRequest) {
       fallbackToSimulator,
     } = body;
 
+    if (typeof baileysGatewayUrl === 'string' && baileysGatewayUrl.trim()) {
+      const urlCheck = validateGatewayUrl(baileysGatewayUrl.trim());
+      if (!urlCheck.valid) {
+        return NextResponse.json({ success: false, error: urlCheck.error || 'Invalid Baileys Gateway URL' }, { status: 400 });
+      }
+    }
+
     const currentSettings = await db.getSiteSettings();
+    const prevGw = currentSettings.whatsappGateway;
+
+    // Preserve existing stored secrets when client sends back masked placeholder
+    const resolveSecret = (incoming: unknown, previous?: string): string | undefined => {
+      if (typeof incoming !== 'string') return previous;
+      const trimmed = incoming.trim();
+      if (isMaskedSecret(trimmed)) return previous;
+      return trimmed || undefined;
+    };
+
+    const allowedProviders: Array<WhatsAppGatewayConfig['provider']> = [
+      'baileys_gateway',
+      'meta_cloud_api',
+      'ultramsg_cloud',
+      'greenapi_cloud',
+      'dev_simulator',
+    ];
+    const safeProvider = allowedProviders.includes(provider) ? provider : 'baileys_gateway';
+
     const updatedGateway: WhatsAppGatewayConfig = {
-      provider: provider || 'baileys_gateway',
-      baileysGatewayUrl: typeof baileysGatewayUrl === 'string' ? baileysGatewayUrl.trim() : undefined,
-      baileysApiKey: typeof baileysApiKey === 'string' ? baileysApiKey.trim() : undefined,
-      metaCloudToken: typeof metaCloudToken === 'string' ? metaCloudToken.trim() : undefined,
-      metaPhoneNumberId: typeof metaPhoneNumberId === 'string' ? metaPhoneNumberId.trim() : undefined,
-      ultraMsgInstanceId: typeof ultraMsgInstanceId === 'string' ? ultraMsgInstanceId.trim() : undefined,
-      ultraMsgToken: typeof ultraMsgToken === 'string' ? ultraMsgToken.trim() : undefined,
-      greenApiInstanceId: typeof greenApiInstanceId === 'string' ? greenApiInstanceId.trim() : undefined,
-      greenApiToken: typeof greenApiToken === 'string' ? greenApiToken.trim() : undefined,
-      senderPhone: typeof senderPhone === 'string' ? senderPhone.trim() : undefined,
+      provider: safeProvider,
+      baileysGatewayUrl: typeof baileysGatewayUrl === 'string' ? baileysGatewayUrl.trim() : prevGw?.baileysGatewayUrl,
+      baileysApiKey: resolveSecret(baileysApiKey, prevGw?.baileysApiKey),
+      metaCloudToken: resolveSecret(metaCloudToken, prevGw?.metaCloudToken),
+      metaPhoneNumberId: typeof metaPhoneNumberId === 'string' ? metaPhoneNumberId.trim() : prevGw?.metaPhoneNumberId,
+      ultraMsgInstanceId: typeof ultraMsgInstanceId === 'string' ? ultraMsgInstanceId.trim() : prevGw?.ultraMsgInstanceId,
+      ultraMsgToken: resolveSecret(ultraMsgToken, prevGw?.ultraMsgToken),
+      greenApiInstanceId: typeof greenApiInstanceId === 'string' ? greenApiInstanceId.trim() : prevGw?.greenApiInstanceId,
+      greenApiToken: resolveSecret(greenApiToken, prevGw?.greenApiToken),
+      senderPhone: typeof senderPhone === 'string' ? senderPhone.trim() : prevGw?.senderPhone,
       fallbackToSimulator: fallbackToSimulator !== false,
       lastPing: new Date().toISOString(),
     };
@@ -191,13 +251,14 @@ export async function POST(request: NextRequest) {
     await db.recordAuditEvent('whatsapp_gateway_updated', undefined, {
       provider: updatedGateway.provider,
       hasBaileysUrl: Boolean(updatedGateway.baileysGatewayUrl),
+      fallbackToSimulator: updatedGateway.fallbackToSimulator,
       updatedAt: new Date().toISOString(),
     });
 
     return NextResponse.json({
       success: true,
       message: 'WhatsApp Gateway settings saved and applied dynamically.',
-      data: updatedGateway,
+      data: maskGatewayResponse(updatedGateway),
     });
   } catch (err) {
     console.error('Failed to update WhatsApp gateway settings:', err);
@@ -207,8 +268,12 @@ export async function POST(request: NextRequest) {
 
 export async function PATCH(request: NextRequest) {
   try {
-    if (!verifyAdminRequest(request)) {
-      return NextResponse.json({ success: false, error: 'Unauthorized: Admin authentication required' }, { status: 401 });
+    const auth = await verifyAdminRequestAsync(request, ['super_admin']);
+    if (!auth.ok) {
+      return NextResponse.json(
+        { success: false, error: auth.status === 403 ? 'Forbidden: Super Admin access required' : 'Unauthorized: Admin authentication required' },
+        { status: auth.status }
+      );
     }
 
     const body = await request.json();
@@ -229,7 +294,6 @@ export async function PATCH(request: NextRequest) {
         success: result.success,
         deliveredVia: result.deliveredVia,
         messageId: result.messageId,
-        testCode,
         latencyMs,
         error: result.error,
       });

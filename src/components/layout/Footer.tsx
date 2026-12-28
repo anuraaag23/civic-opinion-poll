@@ -99,8 +99,18 @@ export function Footer() {
                 </Link>
               </li>
               <li>
+                <Link href="/how-it-works" className="hover:text-[var(--accent)] transition-colors inline-flex items-center gap-1.5 font-medium py-1 touch-manipulation cursor-pointer">
+                  <span>{language === 'hi' ? 'सुरक्षा कैसे काम करती है' : 'How Security Works'}</span>
+                </Link>
+              </li>
+              <li>
                 <Link href="/how-to-use" className="hover:text-[var(--accent)] transition-colors inline-flex items-center gap-1.5 font-medium py-1 touch-manipulation cursor-pointer">
                   <span>{language === 'hi' ? 'उपयोग कैसे करें (गाइड)' : 'How to Use Guide'}</span>
+                </Link>
+              </li>
+              <li>
+                <Link href="/support" className="hover:text-[var(--accent)] transition-colors inline-flex items-center gap-1.5 font-medium py-1 touch-manipulation cursor-pointer">
+                  <span>{language === 'hi' ? 'सहायता एवं शिकायत' : 'Support & Grievance'}</span>
                 </Link>
               </li>
               <li>

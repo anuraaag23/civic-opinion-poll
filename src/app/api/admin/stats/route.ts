@@ -19,7 +19,9 @@ export async function GET(request: Request) {
       data: {
         totalVerified: stats.totalVerified,
         totalResponses: stats.totalResponses,
+        totalReceipts: stats.totalReceipts,
         totalFailures: stats.totalFailures,
+        openFeedbackCount: stats.openFeedbackCount,
         partiesCount: stats.partiesCount,
         activePollsCount: stats.activePollsCount,
         lastUpdated: new Date().toISOString(),

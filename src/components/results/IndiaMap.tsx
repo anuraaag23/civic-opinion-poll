@@ -4,6 +4,7 @@ import React, { useState, useMemo, useRef } from 'react';
 import Link from 'next/link';
 import { useI18n } from '@/lib/i18n/context';
 import { INDIAN_STATES } from '@/lib/data/parties';
+import { StateVoteLeader } from '@/lib/types';
 import { GlassCard } from '@/components/ui/GlassCard';
 import { GlassBadge } from '@/components/ui/GlassBadge';
 import {
@@ -27,6 +28,7 @@ interface IndiaMapProps {
   selectedStateId?: string;
   className?: string;
   showLinkToCM?: boolean;
+  stateLeaders?: StateVoteLeader[];
 }
 
 export function IndiaMap({
@@ -34,20 +36,39 @@ export function IndiaMap({
   selectedStateId = 'uttar-pradesh',
   className = '',
   showLinkToCM = true,
+  stateLeaders,
 }: IndiaMapProps) {
   const { language } = useI18n();
-  const [activeStateId, setActiveStateId] = useState<string>(selectedStateId);
+  const [internalStateId, setInternalStateId] = useState<string>(selectedStateId);
+  const activeStateId = onSelectState ? selectedStateId : internalStateId;
   const [hoveredStateId, setHoveredStateId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(null);
+  const [fetchedLeaders, setFetchedLeaders] = useState<StateVoteLeader[]>([]);
   const mapContainerRef = useRef<HTMLDivElement>(null);
 
-  // Sync state if controlled from outside
   React.useEffect(() => {
-    if (selectedStateId) {
-      setActiveStateId(selectedStateId);
-    }
-  }, [selectedStateId]);
+    if (stateLeaders) return;
+    let cancelled = false;
+    fetch('/api/polls/poll-state-cm-2029/results?breakdown=states')
+      .then((r) => r.json())
+      .then((d) => {
+        if (!cancelled && d.success && Array.isArray(d.stateLeaders)) {
+          setFetchedLeaders(d.stateLeaders);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [stateLeaders]);
+
+  const leaderByState = useMemo(() => {
+    const map = new Map<string, StateVoteLeader>();
+    const list = stateLeaders ?? fetchedLeaders;
+    list.forEach((item) => map.set(item.stateCode.toLowerCase(), item));
+    return map;
+  }, [stateLeaders, fetchedLeaders]);
 
   const activeState = useMemo(() => {
     return (
@@ -67,7 +88,7 @@ export function IndiaMap({
   }, [activeState.id]);
 
   const handleStateClick = (stateId: string) => {
-    setActiveStateId(stateId);
+    setInternalStateId(stateId);
     if (onSelectState) {
       onSelectState(stateId);
     }
@@ -100,11 +121,14 @@ export function IndiaMap({
     );
   }, [searchQuery]);
 
-  // Projected margin calculation
+  const activeLive = leaderByState.get(activeState.id.toLowerCase()) || null;
+  const hoveredLive = hoveredState ? leaderByState.get(hoveredState.id.toLowerCase()) || null : null;
+
+  // Real vote margin calculation (no hardcoded projections!)
   const margin = useMemo(() => {
-    if (!activeState.runnerUp) return null;
-    return (activeState.projectedShare - activeState.runnerUp.projectedShare).toFixed(1);
-  }, [activeState]);
+    if (!activeLive || !activeLive.runnerUpShortName) return null;
+    return (activeLive.leadingPercentage - activeLive.runnerUpPercentage).toFixed(1);
+  }, [activeLive]);
 
   return (
     <div className={`space-y-6 ${className}`}>
@@ -203,7 +227,11 @@ export function IndiaMap({
                   </span>
                 </div>
                 <div className="text-[11px] text-slate-300 font-medium">
-                  {language === 'hi' ? 'अग्रणी:' : 'Lead:'} {hoveredState.leadingCandidateEn.split('/')[0].trim()} ({hoveredState.projectedShare}%)
+                  {hoveredLive
+                    ? `${language === 'hi' ? 'अग्रणी:' : 'Live Lead:'} ${hoveredLive.leadingShortName || '—'} (${hoveredLive.leadingPercentage}% • ${hoveredLive.totalVotes} votes)`
+                    : language === 'hi'
+                    ? 'अभी कोई मत दर्ज नहीं'
+                    : 'No votes recorded yet'}
                 </div>
               </div>
             )}
@@ -224,20 +252,22 @@ export function IndiaMap({
               {REALISTIC_INDIA_STATES.map((state) => {
                 const isSelected = activeState.id === state.id;
                 const isHovered = hoveredStateId === state.id;
+                const live = leaderByState.get(state.id.toLowerCase());
+                const liveColor = live?.leadingColor || null;
 
-                let fill = 'var(--bg-surface)';
-                let fillOpacity = 0.45;
+                let fill = liveColor || 'var(--bg-surface)';
+                let fillOpacity = liveColor ? 0.55 : 0.45;
                 let stroke = 'var(--border-glass)';
                 let strokeWidth = 1.1;
 
                 if (isSelected) {
-                  fill = state.leadingPartyColor;
-                  fillOpacity = 0.9;
+                  fill = liveColor || '#2563EB';
+                  fillOpacity = 0.92;
                   stroke = '#38BDF8';
                   strokeWidth = 2.4;
                 } else if (isHovered) {
-                  fill = state.leadingPartyColor;
-                  fillOpacity = 0.65;
+                  fill = liveColor || '#3B82F6';
+                  fillOpacity = 0.72;
                   stroke = '#FFFFFF';
                   strokeWidth = 1.8;
                 }
@@ -348,7 +378,7 @@ export function IndiaMap({
 
               <div
                 className="w-12 h-12 rounded-2xl flex flex-col items-center justify-center font-mono text-white shadow-lg transition-colors shrink-0"
-                style={{ backgroundColor: activeState.leadingPartyColor }}
+                style={{ backgroundColor: activeLive?.leadingColor || '#475569' }}
               >
                 <span className="text-base font-black leading-none">{activeState.code}</span>
                 <span className="text-[9px] font-bold opacity-80 mt-0.5">#{activeState.nationalSeatRank}</span>
@@ -373,11 +403,11 @@ export function IndiaMap({
 
               <div className="p-3.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-glass)] space-y-1">
                 <span className="text-[10px] text-[var(--text-tertiary)] uppercase font-semibold block">
-                  {language === 'hi' ? 'अग्रणी मत प्रतिशत' : 'Leader Vote Share'}
+                  {language === 'hi' ? 'अग्रणी मत प्रतिशत' : 'Live Leader Share'}
                 </span>
                 <div className="flex items-baseline gap-1.5">
                   <span className="text-xl font-black text-emerald-500 font-mono">
-                    {activeState.projectedShare}%
+                    {activeLive ? `${activeLive.leadingPercentage}%` : '0%'}
                   </span>
                   {margin && (
                     <span className="text-[10px] font-bold text-emerald-500 font-mono">
@@ -388,80 +418,92 @@ export function IndiaMap({
               </div>
             </div>
 
-            {/* Contest Spotlight: Front-Runner vs Challenger */}
+            {/* Live State Vote Breakdown */}
             <div className="p-4 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent)]/30 space-y-3">
               <div className="flex items-center justify-between text-xs border-b border-[var(--accent)]/20 pb-2">
                 <span className="font-bold text-[var(--accent)] uppercase tracking-wider text-[10px] flex items-center gap-1.5">
                   <Swords className="w-3.5 h-3.5" />
-                  {language === 'hi' ? 'राज्य जनमत रुझान' : 'State CM Contest Projection'}
+                  {language === 'hi' ? 'वास्तविक राज्य मत परिणाम' : 'Live State Poll Tally'}
                 </span>
                 <span className="text-[10px] font-mono font-bold text-[var(--text-tertiary)]">
-                  {language === 'hi' ? 'शीर्ष द्वंद' : 'Front-Runner vs Challenger'}
+                  {activeLive
+                    ? `${activeLive.totalVotes.toLocaleString('en-IN')} ${language === 'hi' ? 'मत' : 'votes'}`
+                    : language === 'hi'
+                    ? '0 मत दर्ज'
+                    : '0 votes yet'}
                 </span>
               </div>
 
-              {/* #1 Front-Runner */}
-              <div className="flex items-center justify-between gap-3 text-xs">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div
-                    className="w-3.5 h-3.5 rounded-full shrink-0 shadow-sm"
-                    style={{ backgroundColor: activeState.leadingPartyColor }}
-                  />
-                  <div className="truncate">
-                    <div className="flex items-center gap-1.5">
-                      <span className="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-500 text-[9px] font-black uppercase font-mono">
-                        #1 Lead
-                      </span>
-                      <span className="font-black text-[var(--text-primary)] truncate text-xs">
-                        {language === 'hi' ? activeState.leadingCandidateHi : activeState.leadingCandidateEn}
-                      </span>
-                    </div>
-                    <span className="text-[11px] text-[var(--text-secondary)] font-medium">
-                      {activeState.defaultLeadingParty.replace('party-', '').toUpperCase()} Front
-                    </span>
-                  </div>
-                </div>
-                <div className="text-right shrink-0">
-                  <span className="text-sm font-black text-[var(--text-primary)] font-mono block">
-                    {activeState.projectedShare}%
-                  </span>
-                  <span className="text-[10px] font-bold text-emerald-500 font-mono">
-                    Projected Win
-                  </span>
-                </div>
-              </div>
-
-              {/* #2 Challenger / Runner-Up */}
-              {activeState.runnerUp && (
-                <div className="flex items-center justify-between gap-3 text-xs pt-1 border-t border-[var(--border-glass)]">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div
-                      className="w-3.5 h-3.5 rounded-full shrink-0 shadow-sm"
-                      style={{ backgroundColor: activeState.runnerUp.partyColor }}
-                    />
-                    <div className="truncate">
-                      <div className="flex items-center gap-1.5">
-                        <span className="px-1.5 py-0.2 rounded bg-slate-500/20 text-[var(--text-secondary)] text-[9px] font-black uppercase font-mono">
-                          #2 Challenger
-                        </span>
-                        <span className="font-bold text-[var(--text-secondary)] truncate text-xs">
-                          {language === 'hi' ? activeState.runnerUp.candidateHi : activeState.runnerUp.candidateEn}
+              {activeLive ? (
+                <>
+                  <div className="flex items-center justify-between gap-3 text-xs">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div
+                        className="w-3.5 h-3.5 rounded-full shrink-0 shadow-sm"
+                        style={{ backgroundColor: activeLive.leadingColor || '#2563EB' }}
+                      />
+                      <div className="truncate">
+                        <div className="flex items-center gap-1.5">
+                          <span className="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-500 text-[9px] font-black uppercase font-mono">
+                            #1 Lead
+                          </span>
+                          <span className="font-black text-[var(--text-primary)] truncate text-xs">
+                            {activeLive.leadingShortName || '—'}
+                          </span>
+                        </div>
+                        <span className="text-[11px] text-[var(--text-secondary)] font-medium">
+                          {activeLive.leadingCount.toLocaleString('en-IN')} {language === 'hi' ? 'मत' : 'verified votes'}
                         </span>
                       </div>
-                      <span className="text-[11px] text-[var(--text-tertiary)] font-medium">
-                        {activeState.runnerUp.party} Front
+                    </div>
+                    <div className="text-right shrink-0">
+                      <span className="text-sm font-black text-[var(--text-primary)] font-mono block">
+                        {activeLive.leadingPercentage}%
+                      </span>
+                      <span className="text-[10px] font-bold text-emerald-500 font-mono">
+                        Live Leader
                       </span>
                     </div>
                   </div>
-                  <div className="text-right shrink-0">
-                    <span className="text-sm font-bold text-[var(--text-secondary)] font-mono block">
-                      {activeState.runnerUp.projectedShare}%
-                    </span>
-                    <span className="text-[10px] font-medium text-[var(--text-tertiary)] font-mono">
-                      Runner-up
-                    </span>
-                  </div>
-                </div>
+
+                  {activeLive.runnerUpShortName && (
+                    <div className="flex items-center justify-between gap-3 text-xs pt-1 border-t border-[var(--border-glass)]">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div
+                          className="w-3.5 h-3.5 rounded-full shrink-0 shadow-sm"
+                          style={{ backgroundColor: activeLive.runnerUpColor || '#64748B' }}
+                        />
+                        <div className="truncate">
+                          <div className="flex items-center gap-1.5">
+                            <span className="px-1.5 py-0.2 rounded bg-slate-500/20 text-[var(--text-secondary)] text-[9px] font-black uppercase font-mono">
+                              #2 Runner-Up
+                            </span>
+                            <span className="font-bold text-[var(--text-secondary)] truncate text-xs">
+                              {activeLive.runnerUpShortName}
+                            </span>
+                          </div>
+                          <span className="text-[11px] text-[var(--text-tertiary)] font-medium">
+                            {activeLive.runnerUpCount.toLocaleString('en-IN')} {language === 'hi' ? 'मत' : 'votes'}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <span className="text-sm font-bold text-[var(--text-secondary)] font-mono block">
+                          {activeLive.runnerUpPercentage}%
+                        </span>
+                        <span className="text-[10px] font-medium text-[var(--text-tertiary)] font-mono">
+                          Runner-up
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <p className="text-xs text-[var(--text-secondary)] py-2">
+                  {language === 'hi'
+                    ? 'इस राज्य के लिए अभी तक कोई सत्यापित वोट दर्ज नहीं हुआ है। पहले मतदाता बनें!'
+                    : 'No verified votes have been cast in this state yet. Cast the first vote to shade the map live.'}
+                </p>
               )}
             </div>
 

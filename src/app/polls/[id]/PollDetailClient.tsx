@@ -27,6 +27,7 @@ export function PollDetailClient({ idOrSlug }: PollDetailClientProps) {
   const [isLoading, setIsLoading] = useState(true);
   const [step, setStep] = useState<FlowStep>('RULES');
   const [anonymousToken, setAnonymousToken] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState<{ receiptId?: string; proofHash?: string } | null>(null);
 
   useEffect(() => {
     async function loadPoll() {
@@ -197,12 +198,21 @@ export function PollDetailClient({ idOrSlug }: PollDetailClientProps) {
         <VotingView
           poll={poll}
           anonymousToken={anonymousToken || 'anonymous-open'}
-          onVoteSuccess={() => setStep('SUCCESS')}
+          onVoteSuccess={(r) => {
+            if (r) setReceipt(r);
+            setStep('SUCCESS');
+          }}
         />
       )}
 
       {/* Step 4: Success View */}
-      {step === 'SUCCESS' && <SuccessState pollSlug={poll.slug} />}
+      {step === 'SUCCESS' && (
+        <SuccessState
+          pollSlug={poll.slug}
+          receiptId={receipt?.receiptId}
+          proofHash={receipt?.proofHash}
+        />
+      )}
 
       {/* Step 5: Duplicate Notice */}
       {step === 'DUPLICATE' && <DuplicateState pollSlug={poll.slug} />}

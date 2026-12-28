@@ -22,21 +22,19 @@ import {
 
 interface SuccessStateProps {
   pollSlug: string;
+  receiptId?: string;
+  proofHash?: string;
 }
 
-export function SuccessState({ pollSlug }: SuccessStateProps) {
+export function SuccessState({ pollSlug, receiptId, proofHash }: SuccessStateProps) {
   const { t, language } = useI18n();
   const [copied, setCopied] = useState(false);
   const [receiptCopied, setReceiptCopied] = useState(false);
-  const [receiptHash, setReceiptHash] = useState('');
+  const receiptHash = receiptId || '';
   const [isDownloading, setIsDownloading] = useState(false);
 
   useEffect(() => {
     try {
-      const raw = `${pollSlug}-${Date.now()}-${Math.random().toString(36).substring(2, 10)}`;
-      const hash = `MV-${btoa(raw).replace(/[^a-zA-Z0-9]/g, '').slice(0, 16).toUpperCase()}`;
-      setReceiptHash(hash);
-
       confetti({
         particleCount: 100,
         spread: 70,
@@ -44,7 +42,7 @@ export function SuccessState({ pollSlug }: SuccessStateProps) {
         colors: ['#2457D6', '#2E8B57', '#F59E0B', '#38BDF8', '#FFFFFF'],
       });
     } catch {}
-  }, [pollSlug]);
+  }, [pollSlug, proofHash]);
 
   const handleCopyReceipt = async () => {
     if (!receiptHash) return;
@@ -59,7 +57,10 @@ export function SuccessState({ pollSlug }: SuccessStateProps) {
 
   const handleWhatsAppShare = () => {
     if (!receiptHash) return;
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://meravote.org';
+    const origin =
+      typeof window !== 'undefined'
+        ? window.location.origin
+        : process.env.NEXT_PUBLIC_SITE_URL || 'https://meravote.in';
     const auditUrl = `${origin}/audit?receipt=${encodeURIComponent(receiptHash)}`;
     const resultsUrl = `${origin}/polls/${pollSlug}/results`;
 
@@ -187,7 +188,10 @@ export function SuccessState({ pollSlug }: SuccessStateProps) {
       ctx.fillText('• Single-use CSPRNG participation token has self-destructed upon ballot commitment.', 40, 391);
 
       // Bottom bar
-      const origin = typeof window !== 'undefined' ? window.location.origin : 'https://meravote.org';
+      const origin =
+      typeof window !== 'undefined'
+        ? window.location.origin
+        : process.env.NEXT_PUBLIC_SITE_URL || 'https://meravote.in';
       ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
       ctx.fillRect(20, 425, 760, 55);
       ctx.fillStyle = '#38BDF8';

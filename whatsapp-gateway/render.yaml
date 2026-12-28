@@ -9,5 +9,10 @@ services:
     envVars:
       - key: PORT
         value: 10000
+      - key: AUTH_DIR
+        value: /var/data/baileys_auth_info
       - key: WHATSAPP_BAILEYS_API_KEY
         generateValue: true
+    # NOTE: Render free tier uses ephemeral disk (auth session resets on restart/deploy).
+    # Upgrade to Starter plan and attach a 1GB persistent disk mounted at /var/data
+    # so QR pairing persists across restarts, OR use Railway Volumes / VPS / Meta Cloud API.

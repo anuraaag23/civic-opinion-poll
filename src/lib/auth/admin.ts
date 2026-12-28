@@ -1,13 +1,21 @@
 import crypto from 'crypto';
 import { NextRequest } from 'next/server';
 import { db } from '../db';
+import { AdminRole } from '../types';
+import { isProductionMode } from '../config/site';
 
 const SESSION_SECRET =
   process.env.ADMIN_SESSION_SECRET ||
   process.env.VOTING_HMAC_SECRET ||
   'meravote_admin_secure_session_key_2026_salt';
 
-// In-memory rate limiting bucket for admin authentication attempts
+if (isProductionMode() && !process.env.ADMIN_SESSION_SECRET) {
+  console.warn(
+    '[security] ADMIN_SESSION_SECRET is not explicitly configured; set a dedicated secret to isolate admin sessions from voting HMACs.'
+  );
+}
+
+// In-memory rate limiting bucket for admin authentication attempts (paired with Supabase check in routes)
 interface RateLimitRecord {
   attempts: number;
   firstAttempt: number;
@@ -16,12 +24,9 @@ interface RateLimitRecord {
 
 const loginAttempts = new Map<string, RateLimitRecord>();
 const MAX_ATTEMPTS = 5;
-const WINDOW_MS = 15 * 60 * 1000; // 15 minutes
-const LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes lockout
+const WINDOW_MS = 15 * 60 * 1000;
+const LOCKOUT_MS = 15 * 60 * 1000;
 
-/**
- * Checks if the IP is currently rate-limited or locked out.
- */
 export function checkAdminRateLimit(ip: string): { allowed: boolean; remainingAttempts: number; retryAfterSeconds?: number } {
   const now = Date.now();
   const record = loginAttempts.get(ip);
@@ -30,13 +35,11 @@ export function checkAdminRateLimit(ip: string): { allowed: boolean; remainingAt
     return { allowed: true, remainingAttempts: MAX_ATTEMPTS };
   }
 
-  // Check if locked out
   if (record.lockedUntil && record.lockedUntil > now) {
     const retryAfterSeconds = Math.ceil((record.lockedUntil - now) / 1000);
     return { allowed: false, remainingAttempts: 0, retryAfterSeconds };
   }
 
-  // Check if window expired
   if (now - record.firstAttempt > WINDOW_MS) {
     loginAttempts.delete(ip);
     return { allowed: true, remainingAttempts: MAX_ATTEMPTS };
@@ -50,9 +53,6 @@ export function checkAdminRateLimit(ip: string): { allowed: boolean; remainingAt
   return { allowed: true, remainingAttempts: MAX_ATTEMPTS - record.attempts };
 }
 
-/**
- * Records a failed attempt for the given IP.
- */
 export function recordAdminAuthFailure(ip: string) {
   const now = Date.now();
   const record = loginAttempts.get(ip);
@@ -67,16 +67,10 @@ export function recordAdminAuthFailure(ip: string) {
   }
 }
 
-/**
- * Clears rate limiting record on successful authentication.
- */
 export function clearAdminRateLimit(ip: string) {
   loginAttempts.delete(ip);
 }
 
-/**
- * Timing-safe database-backed comparison of provided credentials against stored admin credentials.
- */
 export async function verifyAdminCredentials(loginId: string, password: string): Promise<boolean> {
   if (!loginId || !password || typeof loginId !== 'string' || typeof password !== 'string') {
     return false;
@@ -84,15 +78,11 @@ export async function verifyAdminCredentials(loginId: string, password: string):
   return db.verifyAdminLogin(loginId, password);
 }
 
-/**
- * Timing-safe comparison of provided passcode against configured hash or active DB credentials.
- */
 export function verifyAdminPasscode(provided: string): boolean {
   if (!provided || typeof provided !== 'string') return false;
 
   const providedHash = crypto.createHash('sha256').update(provided.trim()).digest();
 
-  // If pre-hashed passcode is configured in environment (ADMIN_PASSCODE_HASH)
   if (process.env.ADMIN_PASSCODE_HASH) {
     try {
       const configuredBuffer = Buffer.from(process.env.ADMIN_PASSCODE_HASH.trim(), 'hex');
@@ -102,8 +92,11 @@ export function verifyAdminPasscode(provided: string): boolean {
     } catch {}
   }
 
-  // Fallback to checking active store credentials if already loaded in memory
-  const account = (db as unknown as { civicStore?: { adminAccount?: { passwordSalt: string; passwordHash: string } } }).civicStore?.adminAccount;
+  const account = (
+    db as unknown as {
+      civicStore?: { adminAccount?: { passwordSalt: string; passwordHash: string } };
+    }
+  ).civicStore?.adminAccount;
   if (account) {
     const computed = crypto.scryptSync(provided.trim(), account.passwordSalt, 64).toString('hex');
     const a = Buffer.from(computed, 'hex');
@@ -121,14 +114,27 @@ export function verifyAdminPasscode(provided: string): boolean {
   return false;
 }
 
+export interface AdminSessionClaims {
+  valid: boolean;
+  loginId?: string;
+  adminRole?: AdminRole;
+  nonce?: string;
+  exp?: number;
+}
+
 /**
- * Generates a cryptographically signed session token for authenticated admins.
+ * Generates a cryptographically signed session token carrying RBAC role and revocable nonce.
  */
-export function createAdminSessionToken(): string {
+export function createAdminSessionToken(options?: {
+  loginId?: string;
+  adminRole?: AdminRole;
+}): string {
   const payload = {
     role: 'admin',
+    loginId: options?.loginId || 'admin',
+    adminRole: options?.adminRole || 'super_admin',
     iat: Date.now(),
-    exp: Date.now() + 4 * 60 * 60 * 1000, // 4 hours
+    exp: Date.now() + 4 * 60 * 60 * 1000,
     nonce: crypto.randomBytes(16).toString('hex'),
   };
 
@@ -141,18 +147,37 @@ export function createAdminSessionToken(): string {
   return `${payloadB64}.${signature}`;
 }
 
+export function extractAdminTokenFromRequest(request: Request | NextRequest): string {
+  const authHeader = request.headers.get('authorization');
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearerToken = authHeader.slice(7).trim();
+    if (bearerToken) return bearerToken;
+  }
+
+  const cookieHeader = request.headers.get('cookie') || '';
+  const match = cookieHeader.match(/meravote_admin_token=([^;]+)/);
+  if (match && match[1]) {
+    try {
+      return decodeURIComponent(match[1]);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
 /**
- * Verifies the validity and signature of an admin session token.
+ * Verifies signature & expiration and returns decoded session claims (RBAC role + nonce).
+ * Also checks the local revoked-token cache.
  */
-export function verifyAdminSessionToken(token: string): boolean {
-  if (!token || typeof token !== 'string') return false;
+export function verifyAdminSessionDetails(token: string): AdminSessionClaims {
+  if (!token || typeof token !== 'string') return { valid: false };
 
   const parts = token.split('.');
-  if (parts.length !== 2) return false;
+  if (parts.length !== 2) return { valid: false };
 
   const [payloadB64, signature] = parts;
 
-  // Verify signature in constant time
   const expectedSignature = crypto
     .createHmac('sha256', SESSION_SECRET)
     .update(payloadB64)
@@ -161,43 +186,84 @@ export function verifyAdminSessionToken(token: string): boolean {
   const sigBuffer = Buffer.from(signature);
   const expectedBuffer = Buffer.from(expectedSignature);
 
-  if (sigBuffer.length !== expectedBuffer.length) return false;
-  if (!crypto.timingSafeEqual(sigBuffer, expectedBuffer)) return false;
+  if (sigBuffer.length !== expectedBuffer.length) return { valid: false };
+  if (!crypto.timingSafeEqual(sigBuffer, expectedBuffer)) return { valid: false };
 
-  // Verify expiration
   try {
     const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
-    if (!payload || payload.role !== 'admin') return false;
-    if (typeof payload.exp !== 'number' || Date.now() > payload.exp) return false;
-    return true;
+    if (!payload || payload.role !== 'admin') return { valid: false };
+    if (typeof payload.exp !== 'number' || Date.now() > payload.exp) return { valid: false };
+    if (payload.nonce && db.isAdminTokenRevokedLocal(String(payload.nonce))) {
+      return { valid: false };
+    }
+    const adminRole: AdminRole =
+      payload.adminRole === 'poll_manager' || payload.adminRole === 'moderator'
+        ? payload.adminRole
+        : 'super_admin';
+    return {
+      valid: true,
+      loginId: typeof payload.loginId === 'string' ? payload.loginId : 'admin',
+      adminRole,
+      nonce: typeof payload.nonce === 'string' ? payload.nonce : undefined,
+      exp: payload.exp,
+    };
   } catch {
-    return false;
+    return { valid: false };
   }
 }
 
+export function verifyAdminSessionToken(token: string): boolean {
+  return verifyAdminSessionDetails(token).valid;
+}
+
+export function hasRequiredRole(
+  role: AdminRole | undefined,
+  allowed: AdminRole[]
+): boolean {
+  if (!role) return false;
+  return allowed.includes(role);
+}
+
 /**
- * Helper to authenticate incoming Next.js API requests.
- * Extracts token from cookie or Authorization header.
+ * Synchronous request authentication check (checks signature, expiration, local revocation).
  */
-export function verifyAdminRequest(request: Request | NextRequest): boolean {
-  // 1. Check Authorization Bearer header
-  const authHeader = request.headers.get('authorization');
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const bearerToken = authHeader.slice(7).trim();
-    if (verifyAdminSessionToken(bearerToken)) {
-      return true;
+export function verifyAdminRequest(
+  request: Request | NextRequest,
+  allowedRoles?: AdminRole[]
+): boolean {
+  const token = extractAdminTokenFromRequest(request);
+  const claims = verifyAdminSessionDetails(token);
+  if (!claims.valid) return false;
+  if (allowedRoles && !hasRequiredRole(claims.adminRole, allowedRoles)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Async request authentication check that also verifies DB-backed token revocation
+ * and optional RBAC roles.
+ */
+export async function verifyAdminRequestAsync(
+  request: Request | NextRequest,
+  allowedRoles?: AdminRole[]
+): Promise<{ ok: boolean; status: 200 | 401 | 403; claims?: AdminSessionClaims }> {
+  const token = extractAdminTokenFromRequest(request);
+  const claims = verifyAdminSessionDetails(token);
+  if (!claims.valid) {
+    return { ok: false, status: 401 };
+  }
+
+  if (claims.nonce) {
+    const revoked = await db.isAdminTokenRevoked(claims.nonce);
+    if (revoked) {
+      return { ok: false, status: 401 };
     }
   }
 
-  // 2. Check Cookie
-  const cookieHeader = request.headers.get('cookie') || '';
-  const match = cookieHeader.match(/meravote_admin_token=([^;]+)/);
-  if (match && match[1]) {
-    const cookieToken = decodeURIComponent(match[1]);
-    if (verifyAdminSessionToken(cookieToken)) {
-      return true;
-    }
+  if (allowedRoles && !hasRequiredRole(claims.adminRole, allowedRoles)) {
+    return { ok: false, status: 403, claims };
   }
 
-  return false;
+  return { ok: true, status: 200, claims };
 }

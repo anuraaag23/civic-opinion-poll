@@ -28,6 +28,7 @@ export function CMClient() {
   const [isLoading, setIsLoading] = useState(true);
   const [step, setStep] = useState<FlowStep>('RULES');
   const [anonymousToken, setAnonymousToken] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState<{ receiptId?: string; proofHash?: string } | null>(null);
 
   useEffect(() => {
     async function loadCMPoll() {
@@ -63,7 +64,7 @@ export function CMClient() {
 
     const options: PollOption[] = stateParties.map((party, index) => ({
       id: `opt-cm-${party.id}`,
-      poll_id: `poll-cm-${currentState.id}`,
+      poll_id: rawPoll.id,
       party_id: party.id,
       party,
       display_order: index + 1,
@@ -72,8 +73,8 @@ export function CMClient() {
 
     return {
       ...rawPoll,
-      id: `poll-cm-${currentState.id}`,
-      slug: `cm-${currentState.id}`,
+      id: rawPoll.id,
+      slug: rawPoll.slug || 'cm-state-assembly-poll',
       title_en: stateTitleEn,
       title_hi: stateTitleHi,
       description_en: `State Legislative Assembly opinion poll for ${currentState.name_en} (${currentState.assemblySeats || 'State'} seats). Cast your opinion among recognized parties contesting in ${currentState.name_en}.`,
@@ -220,7 +221,7 @@ export function CMClient() {
                     </h2>
                   </div>
 
-                  <Link href={`/polls/national-opinion-poll-2029/results?state=${currentState.id}`}>
+                  <Link href={`/polls/cm-state-assembly-poll/results?state=${currentState.id}`}>
                     <GlassButton variant="secondary" size="md" className="gap-2 w-full sm:w-auto">
                       <BarChart3 className="w-4 h-4 text-[var(--accent)]" />
                       <span>
@@ -340,12 +341,22 @@ export function CMClient() {
             <VotingView
               poll={stateTailoredPoll}
               anonymousToken={anonymousToken}
-              onVoteSuccess={() => setStep('SUCCESS')}
+              stateCode={currentState.id}
+              onVoteSuccess={(r) => {
+                if (r) setReceipt(r);
+                setStep('SUCCESS');
+              }}
             />
           )}
 
           {/* FLOW: Step 4 Success State */}
-          {step === 'SUCCESS' && <SuccessState pollSlug={stateTailoredPoll.slug} />}
+          {step === 'SUCCESS' && (
+            <SuccessState
+              pollSlug={stateTailoredPoll.slug}
+              receiptId={receipt?.receiptId}
+              proofHash={receipt?.proofHash}
+            />
+          )}
 
           {/* FLOW: Step 5 Duplicate State */}
           {step === 'DUPLICATE' && <DuplicateState pollSlug={stateTailoredPoll.slug} />}

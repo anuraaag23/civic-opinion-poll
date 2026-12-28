@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from 'next';
+import { getSiteUrl } from '@/lib/config/site';
 import './globals.css';
 import { I18nProvider } from '@/lib/i18n/context';
 import { ThemeProvider } from '@/lib/theme/context';
@@ -25,7 +26,7 @@ export const viewport: Viewport = {
 };
 
 export const metadata: Metadata = {
-  metadataBase: new URL('https://meravote.in'),
+  metadataBase: new URL(getSiteUrl()),
   title: {
     default: 'Mera Vote',
     template: '%s | Mera Vote',
@@ -65,7 +66,7 @@ export const metadata: Metadata = {
     description:
       'Mera Vote (मेरा वोट) — Participate in independent public opinion polls with verified eligibility and cryptographically anonymous responses.',
     type: 'website',
-    images: ['/meravote-logo.png'],
+    images: ['/opengraph-image'],
   },
 };
 
@@ -75,7 +76,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <head>
         <link rel="icon" href="/favicon.ico" sizes="any" />
         <link rel="apple-touch-icon" href="/apple-icon.png" />
-        <link rel="manifest" href="/manifest.json" />
+        <link rel="manifest" href="/manifest.webmanifest" />
         <meta name="application-name" content="Mera Vote" />
         <meta name="apple-mobile-web-app-capable" content="yes" />
         <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />

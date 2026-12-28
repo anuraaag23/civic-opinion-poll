@@ -36,18 +36,20 @@ interface LiveResultsViewProps {
   pollIdOrSlug: string;
 }
 
-const MONTH_OPTIONS = [
-  { key: '2026-10', nameEn: 'October 2026 (Current)', nameHi: 'अक्टूबर 2026 (वर्तमान)' },
-  { key: '2026-09', nameEn: 'September 2026', nameHi: 'सितंबर 2026' },
-  { key: '2026-08', nameEn: 'August 2026', nameHi: 'अगस्त 2026' },
-  { key: '2026-07', nameEn: 'July 2026', nameHi: 'जुलाई 2026' },
-  { key: '2026-06', nameEn: 'June 2026', nameHi: 'जून 2026' },
-  { key: '2026-05', nameEn: 'May 2026', nameHi: 'मई 2026' },
-  { key: '2026-04', nameEn: 'April 2026', nameHi: 'अप्रैल 2026' },
-  { key: '2026-03', nameEn: 'March 2026', nameHi: 'मार्च 2026' },
-  { key: '2026-02', nameEn: 'February 2026', nameHi: 'फरवरी 2026' },
-  { key: '2026-01', nameEn: 'January 2026', nameHi: 'जनवरी 2026' },
-];
+const MONTH_OPTIONS = Array.from({ length: 12 }, (_, idx) => {
+  const d = new Date();
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() - idx);
+  const year = d.getUTCFullYear();
+  const monthNum = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const enName = d.toLocaleString('en-IN', { month: 'long', timeZone: 'UTC' });
+  const hiMonths = ['जनवरी', 'फरवरी', 'मार्च', 'अप्रैल', 'मई', 'जून', 'जुलाई', 'अगस्त', 'सितंबर', 'अक्टूबर', 'नवंबर', 'दिसंबर'];
+  return {
+    key: `${year}-${monthNum}`,
+    nameEn: `${enName} ${year}${idx === 0 ? ' (Current)' : ''}`,
+    nameHi: `${hiMonths[d.getUTCMonth()]} ${year}${idx === 0 ? ' (वर्तमान)' : ''}`,
+  };
+});
 
 export function LiveResultsView({ pollIdOrSlug }: LiveResultsViewProps) {
   const { t, language } = useI18n();
