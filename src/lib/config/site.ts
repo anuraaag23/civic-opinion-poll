@@ -118,8 +118,6 @@ export function getEnvDiagnostics() {
     hasAdminSessionSecret: Boolean(process.env.ADMIN_SESSION_SECRET),
     hasClientSalt: Boolean(process.env.CLIENT_SALT),
     hasCronSecret: Boolean(process.env.CRON_SECRET),
-    hasKofiToken: Boolean(process.env.KOFI_VERIFICATION_TOKEN),
-    hasBuyMeAChaiToken: Boolean(process.env.BUYMEACHAI_VERIFICATION_TOKEN),
     hasBaileysUrl: Boolean(process.env.WHATSAPP_BAILEYS_GATEWAY_URL || process.env.WHATSAPP_BAILEYS_API_URL),
     hasBaileysApiKey: Boolean(process.env.WHATSAPP_BAILEYS_API_KEY || process.env.BAILEYS_API_KEY),
     hasMetaCloudApi: Boolean(process.env.WHATSAPP_CLOUD_API_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID),

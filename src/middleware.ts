@@ -188,7 +188,7 @@ export async function middleware(request: NextRequest) {
 
   // 4. Strict CSRF & Origin Validation for state-changing API requests (exact host match only)
   if (request.method !== 'GET' && request.method !== 'HEAD' && pathname.startsWith('/api/')) {
-    if (!pathname.includes('webhook') && !pathname.startsWith('/api/cron/')) {
+    if (!pathname.startsWith('/api/cron/')) {
       const origin = request.headers.get('origin');
       const host = request.headers.get('host')?.toLowerCase();
 
